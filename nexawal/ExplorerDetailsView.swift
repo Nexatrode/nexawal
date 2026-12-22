@@ -13,6 +13,7 @@ struct ExplorerDetailsView: View {
     let txid: String
     let walletSession: UUID
     @ObservedObject var viewModel: WalletViewModel
+    @AppStorage("walletAmountsHidden") private var walletAmountsHidden = false
     @AppStorage(ExplorerPrivacy.setting) private var enabled = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
@@ -41,7 +42,7 @@ struct ExplorerDetailsView: View {
                 Section {
                     LabeledContent("Status", value: data.status == "pending" ? L10n.t("Pending") : L10n.t("Confirmed"))
                     LabeledContent("Confirmations", value: String(data.confirmations))
-                    LabeledContent("Fee", value: data.fee_piconero.flatMap(UInt64.init).map { viewModel.formatExactPiconero($0) } ?? L10n.t("Not available"))
+                    LabeledContent("Fee", value: walletAmountsHidden ? L10n.t("Amounts hidden") : data.fee_piconero.flatMap(UInt64.init).map { viewModel.formatExactPiconero($0) } ?? L10n.t("Not available"))
                     if let height = data.block_height { LabeledContent("Height", value: String(height)) }
                     if let hash = data.block_hash { Text(hash).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
                     if let time = data.block_timestamp { LabeledContent("Time", value: Date(timeIntervalSince1970: Double(time)).formatted()) }
@@ -150,7 +151,7 @@ struct ExplorerDetailsView: View {
         ForEach(d.outputs, id: \.index) { row in
             DisclosureGroup("\(localized("Outputs")) #\(row.index)") {
                 technical("One-time output key", row.key)
-                LabeledContent("Amount", value: row.public_amount_piconero.flatMap(UInt64.init).map { viewModel.formatExactPiconero($0) } ?? localized("Hidden (RingCT)"))
+                LabeledContent("Amount", value: walletAmountsHidden ? L10n.t("Amounts hidden") : row.public_amount_piconero.flatMap(UInt64.init).map { viewModel.formatExactPiconero($0) } ?? localized("Hidden (RingCT)"))
                 LabeledContent("View tag", value: row.view_tag.map { String(format: "%02x", $0) } ?? "—")
                 LabeledContent("Global output index", value: row.global_index ?? "—")
             }

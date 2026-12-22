@@ -13,6 +13,7 @@ enum MainTab: String, Hashable {
     case wallet
     case receive
     case send
+    case history
     case settings
 
     var title: String {
@@ -20,7 +21,18 @@ enum MainTab: String, Hashable {
         case .wallet: return L10n.t("Wallet")
         case .receive: return L10n.t("Receive")
         case .send: return L10n.t("Send")
+        case .history: return L10n.t("Transactions")
         case .settings: return L10n.t("Settings")
+        }
+    }
+
+    var shortcut: KeyEquivalent {
+        switch self {
+        case .wallet: return "1"
+        case .history: return "2"
+        case .receive: return "3"
+        case .send: return "4"
+        case .settings: return ","
         }
     }
 
@@ -31,6 +43,7 @@ enum MainTab: String, Hashable {
         case .wallet: return "house.fill"
         case .receive: return "qrcode"
         case .send: return "paperplane.fill"
+        case .history: return "clock.arrow.circlepath"
         case .settings: return "gearshape.fill"
         }
     }
@@ -248,10 +261,16 @@ struct MainTabView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.colorScheme) private var colorScheme
-    private let tabs: [MainTab] = [.wallet, .receive, .send, .settings]
+    private var tabs: [MainTab] {
+        usesSplitNavigation ? [.wallet, .history, .receive, .send, .settings] : [.wallet, .receive, .send, .settings]
+    }
 
     private var usesSplitNavigation: Bool {
+#if targetEnvironment(macCatalyst)
+        true
+#else
         horizontalSizeClass == .regular && verticalSizeClass == .regular
+#endif
     }
 
     var body: some View {
@@ -292,6 +311,9 @@ struct MainTabView: View {
                 .accessibilityLabel(L10n.t("Finishing the current wallet operation. Wallet actions are paused until it completes."))
             }
         }
+        .onChange(of: usesSplitNavigation) { _, expanded in
+            if !expanded && selectedTab == .history { selectedTab = .wallet }
+        }
         .onChange(of: selectedTab) {
             viewModel.noteUserInteraction()
         }
@@ -308,6 +330,7 @@ struct MainTabView: View {
                             standardSidebar
                         }
                     }
+                    .navigationSplitViewColumnWidth(min: 170, ideal: 205, max: 260)
                     .toolbar(removing: .sidebarToggle)
                 } detail: {
                     tabRoot
@@ -346,12 +369,33 @@ struct MainTabView: View {
                         }
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(tab.shortcut, modifiers: .command)
+                .hoverEffect(.highlight)
+                .accessibilityAddTraits(selected ? .isSelected : [])
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
             }
+            lockButton
         }
         .listStyle(.sidebar)
         .navigationTitle("nexawal")
+    }
+
+    @ViewBuilder
+    private var lockButton: some View {
+        if viewModel.biometricsEnabled && viewModel.showsAuthenticatedShell {
+            Button {
+                viewModel.lockForBackground(closeCore: true)
+            } label: {
+                Label(L10n.neon("Lock wallet", classicUI: classicUI), systemImage: "lock")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("l", modifiers: .command)
+            .hoverEffect(.highlight)
+            .foregroundStyle(classicPalette?.accent ?? .accentColor)
+        }
     }
 
     /// Match iOS/Android techno tab colors: neon green on black, no solid green/white selection pill.
@@ -390,11 +434,14 @@ struct MainTabView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 8)
+                .keyboardShortcut(tab.shortcut, modifiers: .command)
+                .hoverEffect(.highlight)
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
 
             Spacer(minLength: 0)
+            lockButton.padding(.horizontal, 20).padding(.bottom, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(palette.background.ignoresSafeArea())
@@ -415,6 +462,10 @@ struct MainTabView: View {
                 ReceiveView(viewModel: viewModel, draft: $receiveDraft)
             case .send:
                 SendView(viewModel: viewModel, draft: $sendDraft)
+            case .history:
+                NavigationStack {
+                    TransactionsView(viewModel: viewModel, isRoot: true)
+                }
             case .settings:
                 SettingsView(viewModel: viewModel, onWipeRequested: onWipeRequested)
             }

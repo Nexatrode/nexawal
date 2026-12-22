@@ -4,8 +4,8 @@
 
 - Wallet remains the home screen: balance, send/receive, sync status, the latest 10 records,
   **View all transactions (N)**, and a pending shortcut. Counts come from the full ledger.
-- iOS and Android keep the existing four bottom tabs. Transactions is a nested Wallet screen.
-  GPUI has a Transactions sidebar entry.
+- On phones, open Transactions from Wallet. The expanded Apple layout and GPUI also
+  offer Transactions in the sidebar. Wide layouts show selected details beside the list.
 - Transactions searches the entire local ledger by transaction ID, with All / Received / Sent /
   Pending and optional inclusive date ranges. Mobile dates use the device timezone; GPUI labels
   date inputs explicitly as UTC.

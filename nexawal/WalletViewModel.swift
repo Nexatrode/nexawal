@@ -169,6 +169,17 @@ class WalletViewModel: ObservableObject {
         return diff > tol ? diff : 0
     }
 
+    /// Wait for a sustained scan and suppress an ETA during pauses or large rate swings.
+    func remainingScanTime(at now: Date) -> TimeInterval? {
+        guard isRefreshing, !syncStalled, remainingBlocks > 0,
+              let start = scanRateSessionStart, now.timeIntervalSince(start) >= 15,
+              let last = lastScanProgressAt, now.timeIntervalSince(last) < 15,
+              scanBlocksPerSecond > 0, scanBlocksPerSecondRecent > 0,
+              (0.5...2.0).contains(scanBlocksPerSecondRecent / scanBlocksPerSecond) else { return nil }
+        let estimate = Double(remainingBlocks) / ((scanBlocksPerSecond + scanBlocksPerSecondRecent) / 2)
+        return (30...604800).contains(estimate) ? estimate : nil
+    }
+
     var isSynced: Bool {
         // Tip must be a real daemon height (not preflight chainHeight ≈ restoreHeight),
         // scanned within tolerance of tip, and not mid-refresh / interrupted.

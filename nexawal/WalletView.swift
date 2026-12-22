@@ -14,6 +14,8 @@ struct WalletView: View {
     @ObservedObject var viewModel: WalletViewModel
     @ObservedObject private var fiatPrices = FiatPriceService.shared
     @Binding var selectedTab: MainTab
+    @AppStorage("walletAmountsHidden") private var walletAmountsHidden = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var balanceFontSize: CGFloat = 38
     @ScaledMetric(relativeTo: .title2) private var unlockedBalanceFontSize: CGFloat = 20
 
@@ -34,66 +36,6 @@ struct WalletView: View {
         !viewModel.isSynced || viewModel.isRefreshing
     }
 
-    private func directionLabel(_ t: WalletCoreFFIClient.Transfer) -> String {
-        switch t.direction.lowercased() {
-        case "in":
-            return L10n.neon("Received", classicUI: classicUI)
-        case "out":
-            return L10n.neon("Sent", classicUI: classicUI)
-        case "self":
-            return L10n.neon("Self", classicUI: classicUI)
-        default:
-            return classicUI ? t.direction.uppercased() : t.direction
-        }
-    }
-
-    private func transferAccessibilityLabel(_ t: WalletCoreFFIClient.Transfer) -> String {
-        let direction = directionLabel(t)
-        let amount = signedAmountText(t)
-        let status = (t.isPending || t.confirmations == 0)
-            ? L10n.t("Pending")
-            : L10n.format("%lld conf", Int64(t.confirmations))
-        return "\(direction), \(amount), \(status)"
-    }
-
-    /// Direction must not be conveyed by color alone: prefix the amount with a sign glyph
-    /// (in addition to the icon + direction label already shown). Matches Android parity.
-    private func amountSign(_ t: WalletCoreFFIClient.Transfer) -> String {
-        switch t.direction.lowercased() {
-        case "in":
-            return "+ "
-        case "out":
-            return "\u{2212} " // unicode minus, visually distinct from a hyphen
-        default:
-            return ""
-        }
-    }
-
-    private func signedAmountText(_ t: WalletCoreFFIClient.Transfer) -> String {
-        amountSign(t) + viewModel.formatDisplayPiconero(t.amount)
-    }
-
-    private func amountColor(_ t: WalletCoreFFIClient.Transfer) -> Color {
-        if let p = classicPalette {
-            switch t.direction.lowercased() {
-            case "in":
-                return p.success
-            case "out":
-                return p.danger
-            default:
-                return p.primaryText
-            }
-        }
-        switch t.direction.lowercased() {
-        case "in":
-            return .green
-        case "out":
-            return .red
-        default:
-            return .primary
-        }
-    }
-
     private var panelBackground: Color {
         classicPalette?.panel ?? Color(.systemGray6)
     }
@@ -108,41 +50,6 @@ struct WalletView: View {
 
     private var secondaryText: Color {
         classicPalette?.secondaryText ?? .secondary
-    }
-
-    private func formatTransferTimestamp(_ t: WalletCoreFFIClient.Transfer) -> String? {
-        guard let ts = t.timestamp, ts > 0 else { return nil }
-        let d = Date(timeIntervalSince1970: TimeInterval(ts))
-        let seconds = Int(Date().timeIntervalSince(d))
-
-        // Future timestamps shouldn't happen, but if they do, fall back to absolute formatting.
-        if seconds < 0 {
-            return formatTransferTimestampAbsolute(t)
-        }
-
-        // Very small deltas
-        if seconds < 10 { return "just now" }
-        if seconds < 60 { return "\(seconds)s ago" }
-
-        let minutes = seconds / 60
-        if minutes < 60 { return "\(minutes)m ago" }
-
-        let hours = minutes / 60
-        if hours < 24 { return "\(hours)h ago" }
-
-        let days = hours / 24
-        if days < 7 { return "\(days)d ago" }
-
-        return formatTransferTimestampAbsolute(t)
-    }
-
-    private func formatTransferTimestampAbsolute(_ t: WalletCoreFFIClient.Transfer) -> String? {
-        guard let ts = t.timestamp, ts > 0 else { return nil }
-        let d = Date(timeIntervalSince1970: TimeInterval(ts))
-        let f = DateFormatter()
-        f.dateStyle = .short
-        f.timeStyle = .short
-        return f.string(from: d)
     }
 
     private func syncErrorKind(_ error: String) -> SyncErrorKind {
@@ -197,10 +104,193 @@ struct WalletView: View {
         return L10n.format("%lld blocks remaining", Int64(viewModel.remainingBlocks))
     }
 
+    private var balanceSummary: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L10n.neon("Total balance", classicUI: classicUI))
+                    .font(classicUI ? .system(.headline, design: .monospaced) : .headline)
+                    .foregroundStyle(secondaryText)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                AmountVisibilityButton()
+            }
+            Group {
+                if walletAmountsHidden {
+                    Text(verbatim: "••••••").accessibilityLabel(L10n.t("Amounts hidden"))
+                } else {
+                    Text(viewModel.formatDisplayPiconero(viewModel.totalBalance))
+                        .lineLimit(2).minimumScaleFactor(0.65)
+                }
+            }
+            .font(.system(size: balanceFontSize, weight: .bold, design: .monospaced))
+            .foregroundStyle(primaryText)
+
+            if !walletAmountsHidden {
+                FiatApproxText(piconero: viewModel.totalBalance, rate: fiatPrices.displayRate,
+                               font: classicUI ? .system(.subheadline, design: .monospaced) : .subheadline,
+                               color: secondaryText)
+                if viewModel.unlockedBalance != viewModel.totalBalance {
+                    Divider().padding(.vertical, 4)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { availableLabel; Spacer(); availableAmount }
+                        VStack(alignment: .leading) { availableLabel; availableAmount }
+                    }
+                    FiatApproxText(piconero: viewModel.unlockedBalance, rate: fiatPrices.displayRate,
+                                   font: classicUI ? .system(.caption, design: .monospaced) : .caption,
+                                   color: secondaryText)
+                }
+            }
+        }
+    }
+
+    private var availableLabel: some View {
+        Text(L10n.neon("Available", classicUI: classicUI))
+            .foregroundStyle(secondaryText)
+    }
+
+    private var availableAmount: some View {
+        Text(viewModel.formatDisplayPiconero(viewModel.unlockedBalance))
+            .font(.system(size: unlockedBalanceFontSize, weight: .semibold, design: .monospaced))
+            .foregroundStyle(classicPalette?.accent ?? .blue)
+    }
+
+    private var syncIndicatorColor: Color {
+        if viewModel.errorMessage?.isEmpty == false && !viewModel.isRefreshing {
+            return classicPalette?.danger ?? .red
+        }
+        if viewModel.isSynced && !nodeNeedsAttention {
+            return classicPalette?.success ?? .green
+        }
+        return classicPalette?.accent ?? .orange
+    }
+
+    private var syncDisclosure: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                syncDetailsExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(syncIndicatorColor)
+                    .frame(width: 10, height: 10)
+                    .accessibilityHidden(true)
+                Text(syncHeadline())
+                    .font(classicUI ? .system(.headline, design: .monospaced) : .headline)
+                    .foregroundColor(primaryText)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.forward")
+                    .font(classicUI ? .system(size: 13, weight: .semibold, design: .monospaced) : .system(size: 13, weight: .semibold))
+                    .foregroundColor(classicPalette?.accent ?? .secondary)
+                    .rotationEffect(.degrees(syncDetailsExpanded ? 90 : 0))
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(syncDetailsExpanded ? L10n.t("Hide sync details") : L10n.t("Show sync details"))
+    }
+
+    @ViewBuilder
+    private var syncTimeEstimate: some View {
+        if let seconds = viewModel.remainingScanTime(at: Date()) {
+            let units: Set<Duration.UnitsFormatStyle.Unit> = seconds < 60 ? [.seconds] : [.hours, .minutes]
+            let duration = Duration.seconds(seconds.rounded(.up))
+                .formatted(.units(allowed: units, width: .abbreviated, maximumUnitCount: 2))
+            Label("≈ " + duration, systemImage: "clock")
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(secondaryText)
+                .accessibilityLabel(L10n.t("Remaining") + " ≈ " + duration)
+        }
+    }
+
+    @ViewBuilder
+    private var syncMetrics: some View {
+        if syncDetailsExpanded {
+            classicStatusRow(label: L10n.neon("Node", classicUI: classicUI), value: MoneroConfig.daemonAddress)
+            classicStatusRow(label: L10n.neon("Scanned", classicUI: classicUI), value: "\(viewModel.lastScannedHeight)")
+            classicStatusRow(label: L10n.neon("Network Height", classicUI: classicUI), value: "\(viewModel.chainHeight)")
+            classicStatusRow(
+                label: L10n.neon("Progress", classicUI: classicUI),
+                value: String(format: "%.1f%%", viewModel.syncProgress * 100.0)
+            )
+            if !viewModel.isSynced {
+                classicStatusRow(label: L10n.neon("Remaining", classicUI: classicUI), value: L10n.format("%lld blocks", Int64(viewModel.remainingBlocks)))
+            }
+            if viewModel.scanBlocksPerSecond > 0 {
+                classicStatusRow(
+                    label: L10n.neon("Avg throughput", classicUI: classicUI),
+                    value: L10n.format("%.1f blk/s", viewModel.scanBlocksPerSecond)
+                )
+            }
+            if viewModel.scanBlocksPerSecondRecent > 0 {
+                classicStatusRow(
+                    label: L10n.neon("Recent throughput", classicUI: classicUI),
+                    value: L10n.format("%.1f blk/s", viewModel.scanBlocksPerSecondRecent)
+                )
+            }
+        }
+    }
+
+    private var syncCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            syncDisclosure
+            if nodeNeedsAttention {
+                Text(nodeStatus == .unavailable
+                    ? L10n.t("The node check failed. Showing last known wallet data.")
+                    : L10n.t("Current node contact has not been verified. Showing last known wallet data."))
+                    .font(.subheadline)
+                    .foregroundStyle(secondaryText)
+                Button(L10n.t("Check node connection")) {
+                    Task { await viewModel.checkTipAndResumeIfNeeded() }
+                }
+                .disabled(viewModel.nodeContact.isChecking)
+            }
+
+            if syncDetailsExpanded {
+                if let contact = viewModel.nodeContact.lastSuccess {
+                    classicStatusRow(label: L10n.t("Last node contact"),
+                        value: contact.formatted(date: .abbreviated, time: .shortened))
+                }
+                Text(syncDetail())
+                    .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
+                    .foregroundColor(secondaryText)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            syncTimeEstimate
+            if showSyncProgress {
+                ProgressView(value: viewModel.syncProgress)
+                    .progressViewStyle(LinearProgressViewStyle(tint: classicPalette?.progress ?? .accentColor))
+                    .accessibilityValue(L10n.format("Sync progress %lld percent", Int64((viewModel.syncProgress * 100).rounded())))
+            }
+
+            syncMetrics
+        }
+        .accessibilityAddTraits(.updatesFrequently)
+        .padding()
+        .frame(maxWidth: .infinity)
+        .background(panelBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: classicUI ? 4 : 16)
+                .stroke(
+                    classicUI ? (classicPalette?.border ?? .clear) : (classicPalette?.border.opacity(0.7) ?? .clear),
+                    lineWidth: 1
+                )
+        )
+        .cornerRadius(classicUI ? 4 : 16)
+        .padding(.horizontal)
+    }
+
+    private var actionLayout: AnyLayout {
+        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 24) {
+                VStack(spacing: 16) {
                     // Balance / actions
                     ZStack(alignment: .topLeading) {
                         if classicUI {
@@ -215,41 +305,7 @@ struct WalletView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 16) {
-                            Text(classicUI ? "nexawal" : L10n.t("Wallet"))
-                                .font(classicUI ? .system(.headline, design: .monospaced).weight(.bold) : .headline)
-                                .foregroundColor(classicUI ? primaryText : .secondary)
-                                .tracking(classicUI ? 2 : 0)
-
-                            Text(viewModel.formatDisplayPiconero(viewModel.totalBalance))
-                                .font(.system(size: balanceFontSize, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.65)
-                                .foregroundColor(primaryText)
-                            FiatApproxText(
-                                piconero: viewModel.totalBalance,
-                                rate: fiatPrices.displayRate,
-                                font: classicUI ? .system(.subheadline, design: .monospaced) : .subheadline,
-                                color: secondaryText
-                            )
-
-                            if viewModel.unlockedBalance != viewModel.totalBalance {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(L10n.neon("Unlocked", classicUI: classicUI))
-                                        .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
-                                        .foregroundColor(secondaryText)
-                                    Text(viewModel.formatDisplayPiconero(viewModel.unlockedBalance))
-                                        .font(.system(size: unlockedBalanceFontSize, weight: .semibold, design: .monospaced))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.65)
-                                        .foregroundColor(classicPalette?.accent ?? .blue)
-                                    FiatApproxText(
-                                        piconero: viewModel.unlockedBalance,
-                                        rate: fiatPrices.displayRate,
-                                        font: classicUI ? .system(.caption, design: .monospaced) : .caption,
-                                        color: secondaryText
-                                    )
-                                }
-                            }
+                            balanceSummary
 
                             if viewModel.balanceIsStaleWhileSyncing {
                                 Label("Balance updating while sync catches up", systemImage: "clock.arrow.circlepath")
@@ -257,7 +313,7 @@ struct WalletView: View {
                                     .foregroundColor(secondaryText)
                             }
 
-                            HStack(spacing: 12) {
+                            actionLayout {
                                 Button(action: {
                                     selectedTab = .send
                                 }) {
@@ -290,6 +346,7 @@ struct WalletView: View {
                                         .cornerRadius(classicUI ? 4 : 12)
                                 }
                             }
+                            .frame(maxWidth: 460)
                         }
                     }
                     .padding()
@@ -305,107 +362,9 @@ struct WalletView: View {
                     .cornerRadius(classicUI ? 4 : 16)
                     .padding(.horizontal)
 
-                    // Sync details (no section title — matches Android card content)
-                    // The timeline invalidates this card as observations age. Evaluate
-                    // against Date() on each render, including successes between ticks.
+                    // Refresh the age of the latest node contact even between scan events.
                     TimelineView(.periodic(from: .now, by: 15)) { _ in
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                                syncDetailsExpanded.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(
-                                        (viewModel.errorMessage?.isEmpty == false && !viewModel.isRefreshing)
-                                            ? (classicPalette?.danger ?? .red)
-                                            : (viewModel.isSynced && !nodeNeedsAttention ? (classicPalette?.success ?? .green) : (classicPalette?.accent ?? .orange))
-                                    )
-                                    .frame(width: 10, height: 10)
-                                    .accessibilityHidden(true)
-                                Text(syncHeadline())
-                                    .font(classicUI ? .system(.headline, design: .monospaced) : .headline)
-                                    .foregroundColor(primaryText)
-                                    .multilineTextAlignment(.leading)
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.forward")
-                                    .font(classicUI ? .system(size: 13, weight: .semibold, design: .monospaced) : .system(size: 13, weight: .semibold))
-                                    .foregroundColor(classicPalette?.accent ?? .secondary)
-                                    .rotationEffect(.degrees(syncDetailsExpanded ? 90 : 0))
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityHint(syncDetailsExpanded ? L10n.t("Hide sync details") : L10n.t("Show sync details"))
-
-                        if nodeNeedsAttention {
-                            Text(nodeStatus == .unavailable
-                                ? L10n.t("The node check failed. Showing last known wallet data.")
-                                : L10n.t("Current node contact has not been verified. Showing last known wallet data."))
-                                .font(.subheadline)
-                                .foregroundStyle(secondaryText)
-                            Button(L10n.t("Check node connection")) {
-                                Task { await viewModel.checkTipAndResumeIfNeeded() }
-                            }
-                            .disabled(viewModel.nodeContact.isChecking)
-                        }
-
-                        if syncDetailsExpanded {
-                            if let contact = viewModel.nodeContact.lastSuccess {
-                                classicStatusRow(label: L10n.t("Last node contact"),
-                                    value: contact.formatted(date: .abbreviated, time: .shortened))
-                            }
-                            Text(syncDetail())
-                                .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
-                                .foregroundColor(secondaryText)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-
-                        if showSyncProgress {
-                            ProgressView(value: viewModel.syncProgress)
-                                .progressViewStyle(LinearProgressViewStyle(tint: classicPalette?.progress ?? .accentColor))
-                                .accessibilityValue(L10n.format("Sync progress %lld percent", Int64((viewModel.syncProgress * 100).rounded())))
-                        }
-
-                        if syncDetailsExpanded {
-                            classicStatusRow(label: L10n.neon("Node", classicUI: classicUI), value: MoneroConfig.daemonAddress)
-                            classicStatusRow(label: L10n.neon("Scanned", classicUI: classicUI), value: "\(viewModel.lastScannedHeight)")
-                            classicStatusRow(label: L10n.neon("Network Height", classicUI: classicUI), value: "\(viewModel.chainHeight)")
-                            classicStatusRow(
-                                label: L10n.neon("Progress", classicUI: classicUI),
-                                value: String(format: "%.1f%%", viewModel.syncProgress * 100.0)
-                            )
-                            if !viewModel.isSynced {
-                                classicStatusRow(label: L10n.neon("Remaining", classicUI: classicUI), value: L10n.format("%lld blocks", Int64(viewModel.remainingBlocks)))
-                            }
-                            if viewModel.scanBlocksPerSecond > 0 {
-                                classicStatusRow(
-                                    label: L10n.neon("Avg throughput", classicUI: classicUI),
-                                    value: L10n.format("%.1f blk/s", viewModel.scanBlocksPerSecond)
-                                )
-                            }
-                            if viewModel.scanBlocksPerSecondRecent > 0 {
-                                classicStatusRow(
-                                    label: L10n.neon("Recent throughput", classicUI: classicUI),
-                                    value: L10n.format("%.1f blk/s", viewModel.scanBlocksPerSecondRecent)
-                                )
-                            }
-                        }
-                    }
-                    .accessibilityAddTraits(.updatesFrequently)
-                    .padding()
-                    .frame(maxWidth: .infinity)
-                    .background(panelBackground)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: classicUI ? 4 : 16)
-                            .stroke(
-                                classicUI ? (classicPalette?.border ?? .clear) : (classicPalette?.border.opacity(0.7) ?? .clear),
-                                lineWidth: 1
-                            )
-                    )
-                    .cornerRadius(classicUI ? 4 : 16)
-                    .padding(.horizontal)
+                        syncCard
                     }
 
                     VStack(alignment: .leading, spacing: 12) {
@@ -433,6 +392,8 @@ struct WalletView: View {
                             } label: {
                                 WalletTransferRow(transfer: row, viewModel: viewModel)
                             }.buttonStyle(.plain)
+                            .transactionCopyActions(row.txid)
+                            .hoverEffect(.highlight)
                             if row.txid != viewModel.transfers.last?.txid {
                                 Divider().overlay(classicPalette?.border.opacity(0.45) ?? Color.clear)
                             }
@@ -461,6 +422,9 @@ struct WalletView: View {
                     )
                     .cornerRadius(classicUI ? 4 : 16)
                     .padding(.horizontal)
+                    .onChange(of: viewModel.showsAuthenticatedShell) { _, unlocked in
+                        if !unlocked { selectedTransfer = nil }
+                    }
                     .onChange(of: viewModel.historySession) { _, _ in selectedTransfer = nil }
                     .sheet(item: $selectedTransfer) { row in
                         WalletTransferDetails(transfer: row, viewModel: viewModel)
@@ -468,7 +432,7 @@ struct WalletView: View {
                             .environment(\.classicPalette, classicPalette)
                     }
 
-                    HStack(spacing: 12) {
+                    actionLayout {
                         Button(action: {
                             Task {
                                 await viewModel.refreshWallet()
@@ -532,6 +496,7 @@ struct WalletView: View {
                             }
                         }
                     }
+                    .frame(maxWidth: 460)
                     .padding(.horizontal)
 
                     if let error = viewModel.errorMessage {
@@ -552,6 +517,8 @@ struct WalletView: View {
                     }
                 }
                 .padding(.vertical)
+                .frame(maxWidth: 820)
+                .frame(maxWidth: .infinity)
             }
             .background(pageBackground.ignoresSafeArea())
             .navigationTitle("")
@@ -608,6 +575,7 @@ struct SettingsView: View {
     @State private var rescanHeightInput: String
     @State private var gapLimitInput: String
     @State private var accountGapInput: String
+    @AppStorage("walletAmountsHidden") private var walletAmountsHidden = false
     @State private var requireBiometrics: Bool
     @State private var fiatEstimatesEnabled: Bool
     @AppStorage(ExplorerPrivacy.setting) private var explorerDetailsEnabled = false
@@ -651,7 +619,25 @@ struct SettingsView: View {
                         NeonToggle(title: L10n.t("Sound On"), isOn: $sendSoundsEnabled)
                     }
 
-                    settingsCard(title: L10n.t("How to connect")) {
+                    settingsCard(title: L10n.t("Privacy and security")) {
+                        NeonToggle(title: L10n.t("Hide amounts"), isOn: $walletAmountsHidden)
+                        NeonToggle(
+                            title: L10n.t("Require device auth"),
+                            isOn: $requireBiometrics,
+                            disabled: !biometricsAvailable
+                        )
+                        .onChange(of: requireBiometrics) { _, newValue in
+                            persistBiometrics(newValue)
+                        }
+
+                        if !biometricsAvailable {
+                            Text("Biometric or device authentication is not available on this device.")
+                                .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
+                                .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+                        }
+                    }
+
+                    settingsCard(title: L10n.t("Network & Node")) {
                         Picker("How to connect", selection: $networkPolicy) {
                             Text("Clearnet only").tag(MoneroConfig.NetworkPolicy.clearnet)
                             Text("I2P only").tag(MoneroConfig.NetworkPolicy.i2p)
@@ -708,23 +694,6 @@ struct SettingsView: View {
                             secondaryButton("Apply connection settings") {
                                 applyNetwork()
                             }
-                        }
-                    }
-
-                    settingsCard(title: L10n.t("Security")) {
-                        NeonToggle(
-                            title: L10n.t("Require device auth"),
-                            isOn: $requireBiometrics,
-                            disabled: !biometricsAvailable
-                        )
-                        .onChange(of: requireBiometrics) { _, newValue in
-                            persistBiometrics(newValue)
-                        }
-
-                        if !biometricsAvailable {
-                            Text("Biometric or device authentication is not available on this device.")
-                                .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
-                                .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
                         }
                     }
 
@@ -795,6 +764,8 @@ struct SettingsView: View {
                         }
                     }
 
+                    Text(L10n.neon("Advanced", classicUI: classicUI))
+                        .font(.headline).accessibilityAddTraits(.isHeader)
                     settingsCard(title: L10n.t("Explorer details")) {
                         NeonToggle(title: L10n.t("Enable explorer details"), isOn: $explorerDetailsEnabled)
                         Text(L10n.t(ExplorerPrivacy.help))
@@ -878,6 +849,8 @@ struct SettingsView: View {
                     }
                 }
                 .padding()
+                .frame(maxWidth: 680)
+                .frame(maxWidth: .infinity)
             }
             .formKeyboardDismissal()
             .navigationBarTitleDisplayMode(.inline)

@@ -9,9 +9,9 @@ struct ReceiveView: View {
     @Binding private var amountInput: String
     @Binding private var amountInputMode: AmountInputMode
     @Binding private var descriptionInput: String
-    @State private var showCopyConfirmation: Bool = false
-    @State private var copyConfirmationText: String = L10n.t("Address copied to clipboard")
-    @State private var showShareSheet: Bool = false
+    @State private var copyFeedbackID: UUID?
+    @State private var hasColumnSpace = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     // Subaddress UI
     @State private var showCreateSubaddressPrompt: Bool = false
@@ -39,17 +39,32 @@ struct ReceiveView: View {
         return colorScheme == .dark ? Color(.secondarySystemBackground) : .white
     }
 
+    private var formLayout: AnyLayout {
+        if hasColumnSpace && typeSize <= .xLarge {
+            return AnyLayout(HStackLayout(alignment: .top, spacing: 24))
+        }
+        return AnyLayout(VStackLayout(spacing: 24))
+    }
+
     var body: some View {
+        let address = viewModel.currentReceiveAddress()
+        let uri = moneroURI(address: address)
         NavigationStack {
             AdaptiveFormScrollView {
-                VStack(spacing: 24) {
-                    qrSection
-                    amountSection
-                    actionSection
-                    subaddressSection
-                    if showCopyConfirmation {
-                        copyConfirmation
+                formLayout {
+                    qrSection(address: address, uri: uri)
+                        .frame(maxWidth: 480)
+                    VStack(alignment: .leading, spacing: 24) {
+                        amountSection
+                        subaddressSection
                     }
+                    .frame(maxWidth: 480)
+                }
+                .frame(maxWidth: .infinity)
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.size.width >= 640
+                } action: { wide in
+                    hasColumnSpace = wide
                 }
                 .padding()
             }
@@ -64,23 +79,20 @@ struct ReceiveView: View {
                         .font(classicUI ? .system(.headline, design: .monospaced).weight(.bold) : .headline)
                         .foregroundStyle(classicPalette?.primaryText ?? .primary)
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        copyAddress()
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                    }
-                    .foregroundStyle(classicPalette?.accent ?? .accentColor)
-                    .accessibilityLabel(L10n.t("Copy Address"))
-                    .accessibilityAddTraits(.isButton)
-                }
-            }
-            .sheet(isPresented: $showShareSheet) {
-                ActivityView(activityItems: [moneroURI])
             }
         }
         .onAppear {
             Task { await viewModel.loadReceiveSubaddresses() }
+        }
+        .onChange(of: address) { copyFeedbackID = nil }
+        .task(id: copyFeedbackID) {
+            guard copyFeedbackID != nil else { return }
+            do {
+                try await Task.sleep(for: .seconds(2))
+                copyFeedbackID = nil
+            } catch {
+                // Another copy or an address change superseded this timer.
+            }
         }
         .alert("New address label (optional)", isPresented: $showCreateSubaddressPrompt) {
             TextField("Label", text: $newSubaddressLabel)
@@ -142,21 +154,25 @@ struct ReceiveView: View {
         }
     }
 
-    private var qrSection: some View {
+    private func qrSection(address: String, uri: String) -> some View {
         VStack(spacing: 16) {
-            QRCodeView(message: moneroURI)
+            QRCodeView(message: uri)
+                .padding(20)
                 .background(qrQuietZoneBackground)
-                .cornerRadius(classicUI ? 4 : 12)
+                .clipShape(RoundedRectangle(cornerRadius: classicUI ? 4 : 20))
                 .overlay(
-                    RoundedRectangle(cornerRadius: classicUI ? 4 : 12)
-                        .stroke(classicPalette?.border ?? Color.clear, lineWidth: classicUI ? 1 : 0)
+                    RoundedRectangle(cornerRadius: classicUI ? 4 : 20)
+                        .stroke(classicPalette?.border ?? Color(.separator))
                 )
-                .shadow(color: (classicUI || colorScheme == .dark) ? .clear : Color.black.opacity(0.1), radius: 8, x: 0, y: 4)
+                .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.t("Monero receive QR"))
 
-            Text(moneroURI)
+            actionSection(address: address, uri: uri)
+                .disabled(address.isEmpty)
+
+            Text(verbatim: uri)
                 .font(addressFont)
-                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundColor(classicPalette?.primaryText ?? .primary)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -195,7 +211,7 @@ struct ReceiveView: View {
                     .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
                     .overlay(
                         RoundedRectangle(cornerRadius: classicUI ? 4 : 8)
-                            .stroke(classicPalette?.border ?? Color.clear, lineWidth: classicUI ? 1 : 0)
+                            .stroke(classicPalette?.border ?? Color(.separator))
                     )
                     .cornerRadius(classicUI ? 4 : 8)
                     if let piconero = AmountUnitParsing.piconero(
@@ -226,7 +242,7 @@ struct ReceiveView: View {
                         .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
                         .overlay(
                             RoundedRectangle(cornerRadius: classicUI ? 4 : 8)
-                                .stroke(classicPalette?.border ?? Color.clear, lineWidth: classicUI ? 1 : 0)
+                                .stroke(classicPalette?.border ?? Color(.separator))
                         )
                         .cornerRadius(classicUI ? 4 : 8)
                         .accessibilityLabel(L10n.t("Description"))
@@ -242,76 +258,45 @@ struct ReceiveView: View {
         .cornerRadius(classicUI ? 4 : 16)
     }
 
-    private var actionSection: some View {
-        VStack(spacing: 12) {
-            if classicUI, let palette = classicPalette {
-                if #available(iOS 16.0, *) {
-                    ShareLink(item: moneroURI) {
-                        Label("Share Payment Link", systemImage: "square.and.arrow.up")
-                            .neonSecondaryButtonStyle(classicUI: true, palette: palette)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.t("Share Payment Link"))
-                } else {
-                    Button {
-                        showShareSheet = true
-                    } label: {
-                        Label("Share Payment Link", systemImage: "square.and.arrow.up")
-                    }
-                    .buttonStyle(NeonSecondaryButtonStyle(palette: palette))
-                    .accessibilityLabel(L10n.t("Share Payment Link"))
-                }
-
-                Button(action: copyAddress) {
-                    Label("Copy Address", systemImage: "doc.on.doc")
-                        .neonCTAStyle(classicUI: true, palette: palette)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.t("Copy Address"))
-            } else {
-                if #available(iOS 16.0, *) {
-                    ShareLink(item: moneroURI) {
-                        Label("Share Payment Link", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel(L10n.t("Share Payment Link"))
-                } else {
-                    Button {
-                        showShareSheet = true
-                    } label: {
-                        Label("Share Payment Link", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel(L10n.t("Share Payment Link"))
-                }
-
-                Button(action: copyAddress) {
-                    Label("Copy Address", systemImage: "doc.on.doc")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .accessibilityLabel(L10n.t("Copy Address"))
+    private func actionSection(address: String, uri: String) -> some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 12))
+            : AnyLayout(HStackLayout(spacing: 12))
+        let copied = copyFeedbackID != nil
+        return layout {
+            Button {
+                UIPasteboard.general.string = address
+                AppHaptics.light()
+                copyFeedbackID = UUID()
+                UIAccessibility.post(notification: .announcement, argument: L10n.t("Address copied to clipboard"))
+            } label: {
+                Label(copied ? L10n.t("Copied") : L10n.t("Copy Address"),
+                      systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                    .foregroundStyle(classicPalette?.ctaText ?? .white)
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: copied)
             }
+            .buttonStyle(.borderedProminent)
+            .tint(copied ? classicPalette?.success ?? .green : classicPalette?.cta ?? .accentColor)
+            .accessibilityLabel(L10n.t("Copy Address"))
+
+            ShareLink(item: uri) {
+                Label(L10n.t("Share Payment Link"), systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.bordered)
         }
+        .font(classicUI ? .system(.subheadline, design: .monospaced).weight(.semibold) : .subheadline.weight(.semibold))
+        .buttonBorderShape(.capsule)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var copyConfirmation: some View {
-        Text(copyConfirmationText)
-            .font(classicUI ? .system(.footnote, design: .monospaced) : .footnote)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background((classicPalette?.success ?? .green).opacity(0.15))
-            .foregroundColor(classicPalette?.success ?? .green)
-            .cornerRadius(8)
-            .transition(.opacity.combined(with: .move(edge: .top)))
-    }
-
-    private var moneroURI: String {
+    private func moneroURI(address: String) -> String {
         let descriptor = descriptionInput.trimmingCharacters(in: .whitespacesAndNewlines)
         return MoneroPaymentURI.build(
-            address: viewModel.currentReceiveAddress(),
+            address: address,
             amountXmr: sanitizedAmountString,
             description: descriptor.isEmpty ? nil : descriptor
         )
@@ -327,34 +312,12 @@ struct ReceiveView: View {
         }
         return FiatEstimate.formatXmrForInput(piconero: piconero)
     }
-
-    private func copyAddress() {
-        flashCopyConfirmation(
-            text: viewModel.currentReceiveAddress(),
-            message: L10n.t("Address copied to clipboard")
-        )
-    }
-
-    private func flashCopyConfirmation(text: String, message: String) {
-        UIPasteboard.general.string = text
-        AppHaptics.light()
-        copyConfirmationText = message
-        withAnimation(reduceMotion ? nil : .default) {
-            showCopyConfirmation = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            withAnimation(reduceMotion ? nil : .default) {
-                showCopyConfirmation = false
-            }
-        }
-    }
 }
 
 // MARK: - QR Code Rendering
 
 private struct QRCodeView: View {
     let message: String
-    var maxSide: CGFloat = 320
     @Environment(\.classicUI) private var classicUI
     @Environment(\.classicPalette) private var classicPalette
     @Environment(\.colorScheme) private var colorScheme
@@ -362,35 +325,26 @@ private struct QRCodeView: View {
     private static let context = CIContext()
 
     var body: some View {
-        GeometryReader { proxy in
-            let side = min(min(proxy.size.width, proxy.size.height), maxSide)
-            Group {
-                if let image = generateQRCode(for: message, side: max(side, 1)) {
-                    Image(uiImage: image)
-                        .interpolation(.none)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: side, height: side)
-                } else {
-                    Color.secondary
-                        .overlay(
-                            Image(systemName: "xmark.octagon")
-                                .font(.largeTitle)
-                                .foregroundColor(.white)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .frame(width: side, height: side)
-                }
+        Group {
+            if let image = generateQRCode(for: message) {
+                Image(uiImage: image)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                Color.secondary
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay(
+                        Image(systemName: "xmark.octagon")
+                            .font(.largeTitle)
+                            .foregroundColor(.white)
+                    )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .aspectRatio(1, contentMode: .fit)
-        .frame(maxWidth: maxSide, maxHeight: maxSide)
-        .frame(maxWidth: .infinity)
-        .frame(minHeight: 200)
+        .frame(maxWidth: 340)
     }
 
-    private func generateQRCode(for string: String, side: CGFloat) -> UIImage? {
+    private func generateQRCode(for string: String) -> UIImage? {
         guard !string.isEmpty else { return nil }
         let data = Data(string.utf8)
         // CIFilter instances are mutable. Keep each render isolated so two
@@ -403,8 +357,7 @@ private struct QRCodeView: View {
             return nil
         }
 
-        let extent = max(outputImage.extent.size.width, 1)
-        let scale = max(side / extent, 10)
+        let scale: CGFloat = 10
         let scaledImage = outputImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
 
         let colored: CIImage

@@ -8,8 +8,12 @@ struct SendView: View {
     @Environment(\.classicUI) private var classicUI
     @Environment(\.classicPalette) private var classicPalette
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("walletAmountsHidden") private var walletAmountsHidden = false
 
     // Inputs
+    private let form: Binding<SendFormDraft>
     @Binding private var toAddress: String
     @Binding private var amountXMR: String
     @Binding private var amountInputMode: AmountInputMode
@@ -17,19 +21,21 @@ struct SendView: View {
     @Binding private var paymentRecipientName: String
     @State private var suppressDestinationChange: Bool = false
 
-    // State
-    @State private var isEstimating: Bool = false
-    @State private var isMaxMode: Bool = false
-    /// When true, the next amountXMR change is from Send Max fill and must not clear isMaxMode.
-    @State private var suppressAmountChangeClearingMaxMode: Bool = false
-    @State private var isSending: Bool = false
-    @State private var previewReady: Bool = false
-    @State private var approvedIntent: SendPreviewIntent?
-    @State private var pendingIntent: SendPreviewIntent?
+    // Keep the quote out of the editable draft. Dismissing the sheet drops approval.
+    private struct PaymentReview: Identifiable, Equatable {
+        let id: UInt64
+        let intent: SendPreviewIntent
+        let amount: UInt64
+        let fee: UInt64
+    }
+
+    @State private var isMaxMode = false
+    @State private var isSending = false
+    @State private var review: PaymentReview?
+    @State private var previewTask: Task<Void, Never>?
     @State private var previewEpoch: UInt64 = 0
     @State private var errorMessage: String?
     @State private var infoMessage: String?
-    @State private var showSendConfirmation: Bool = false
     @State private var showScanner: Bool = false
 
     // Subaddress send selection (account 0 only for MVP)
@@ -41,18 +47,15 @@ struct SendView: View {
     @State private var subaddressBalanceRequestID = 0
 
     // Outputs
-    @State private var estimatedFeePiconero: UInt64?
     @State private var sentTxid: String?
     @State private var sentFeePiconero: UInt64?
 
-    // In-flight task cancellation / debouncing for fee + sweep previews.
-    @State private var feePreviewTask: Task<Void, Never>?
-    @State private var sweepPreviewTask: Task<Void, Never>?
-
+    private let ringLength: UInt8 = 16
     private let walletManager = WalletManager.shared
 
     init(viewModel: WalletViewModel, draft: Binding<SendFormDraft>) {
         self.viewModel = viewModel
+        form = draft
         _toAddress = draft.toAddress
         _amountXMR = draft.amount
         _amountInputMode = draft.amountMode
@@ -114,20 +117,9 @@ struct SendView: View {
         NavigationStack {
             AdaptiveFormScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let available = availablePiconero(), sendFromSubaddressEnabled || available > 0 {
-                        Text(verbatim: "\(availableLabel()): \(viewModel.formatDisplayPiconero(available))")
-                            .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
-                            .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
-                    } else if sendFromSubaddressEnabled {
-                        Text(shouldShowSubaddressBalanceError
-                             ? L10n.t("Selected subaddress balance unavailable. Try again before sending.")
-                             : L10n.t("Checking selected subaddress balance…"))
-                            .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
-                            .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
-                    }
-
                     toAddressField
                     amountField
+                    availableBalance
                     paymentUriDetails
 
                     if let info = infoMessage {
@@ -142,19 +134,18 @@ struct SendView: View {
                             .foregroundColor(classicPalette?.danger ?? .red)
                     }
 
-                    if let fee = estimatedFeePiconero {
-                        confirmSection(fee: fee)
-                    }
-
                     if let txid = sentTxid, let fee = sentFeePiconero {
                         sentSection(txid: txid, fee: fee)
+                            .transition(.opacity)
                     }
 
-                    actionButtons
+                    reviewAction
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: sentTxid)
                 .padding()
+                .frame(maxWidth: 580)
             }
-            .disabled(isSending || showSendConfirmation)
+            .disabled(isSending || review != nil)
             .navigationBarTitleDisplayMode(.inline)
             .background((classicPalette?.background ?? Color(.systemBackground)).ignoresSafeArea())
             .scrollContentBackground(classicUI ? .hidden : .automatic)
@@ -174,14 +165,14 @@ struct SendView: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .sheet(item: $review) { payment in
+            reviewSheet(payment)
+                .opacity(scenePhase == .active && viewModel.showsAuthenticatedShell ? 1 : 0)
+                .classicTheme(enabled: classicUI, colorScheme: colorScheme)
+                .interactiveDismissDisabled(isSending)
+                .presentationDragIndicator(.visible)
+        }
         .onAppear {
-            // Reset transient state on open
-            errorMessage = nil
-            infoMessage = nil
-            sentTxid = nil
-            sentFeePiconero = nil
-            isMaxMode = false
-
             // Ensure subaddress list is loaded for picker
             Task {
                 await viewModel.loadReceiveSubaddresses()
@@ -191,24 +182,28 @@ struct SendView: View {
             }
         }
         .onChange(of: viewModel.walletActionsReady) { _, ready in
-            guard ready else { return }
-            Task { await refreshSubaddressBalanceIfNeeded() }
-        }
-        .onChange(of: currentPreviewIntent()) { _, intent in
-            if approvedIntent != intent && pendingIntent != intent { invalidatePreview() }
-        }
-        .onDisappear { invalidatePreview() }
-        .onChange(of: amountXMR) { _, _ in
-            // Editing the amount exits sweep mode (programmatic fill sets a suppress flag).
-            guard !suppressAmountChangeClearingMaxMode else {
-                suppressAmountChangeClearingMaxMode = false
+            guard ready else {
+                invalidatePreview()
                 return
             }
-            if isMaxMode {
-                isMaxMode = false
+            Task { await refreshSubaddressBalanceIfNeeded() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { invalidatePreview() }
+        }
+        .onDisappear { invalidatePreview() }
+        .onChange(of: currentPreviewIntent()) { invalidatePreview() }
+        .onChange(of: amountXMR) { invalidatePreview() }
+        .onChange(of: amountInputMode) { invalidatePreview() }
+        .onChange(of: fiatPrices.displayRate == nil) { _, unavailable in
+            // Max temporarily unmounts AmountUnitField and its expired-rate handler.
+            if isMaxMode, unavailable, amountInputMode == .fiat {
+                amountXMR = ""
+                amountInputMode = .xmr
             }
         }
         .onChange(of: toAddress) { _, newValue in
+            invalidatePreview()
             if suppressDestinationChange {
                 suppressDestinationChange = false
                 return
@@ -222,48 +217,39 @@ struct SendView: View {
 
             paymentDescription = ""
             paymentRecipientName = ""
-            estimatedFeePiconero = nil
-            previewReady = false
-            if isMaxMode {
-                isMaxMode = false
-            }
+            isMaxMode = false
         }
         .onChange(of: sendFromSubaddressEnabled) {
+            isMaxMode = false
             Task { await refreshSubaddressBalanceIfNeeded() }
-            if isMaxMode {
-                isMaxMode = false
-                estimatedFeePiconero = nil
-                previewReady = false
-            }
         }
         .onChange(of: fromSubaddressMinor) {
+            isMaxMode = false
             Task { await refreshSubaddressBalanceIfNeeded() }
-            if isMaxMode {
-                isMaxMode = false
-                estimatedFeePiconero = nil
-                previewReady = false
-            }
         }
-        .confirmationDialog(
-            isMaxMode ? L10n.t("Confirm Send Max") : L10n.t("Confirm Send"),
-            isPresented: $showSendConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(isMaxMode ? L10n.t("Confirm Send Max") : L10n.t("Confirm Send")) {
-                guard !isSending else { return }
-                // Disable immediately so dismiss+Task cannot race a second send.
-                isSending = true
-                showSendConfirmation = false
-                Task {
-                    await performSend()
+    }
+
+    @ViewBuilder
+    private var availableBalance: some View {
+        if let available = availablePiconero() {
+            VStack(alignment: .leading, spacing: 4) {
+                let value = walletAmountsHidden ? "••••••" : viewModel.formatDisplayPiconero(available)
+                Text(verbatim: "\(availableLabel()): \(value)")
+                    .accessibilityLabel(availableLabel())
+                    .accessibilityValue(walletAmountsHidden ? L10n.t("Amounts hidden") : value)
+                if !walletAmountsHidden {
+                    FiatApproxText(piconero: available, rate: fiatPrices.displayRate,
+                                   color: classicPalette?.secondaryText ?? .secondary)
                 }
             }
-            .disabled(isSending)
-            Button("Cancel", role: .cancel) {
-            }
-            .disabled(isSending)
-        } message: {
-            Text(confirmationMessage())
+            .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
+            .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+        } else if sendFromSubaddressEnabled {
+            Text(shouldShowSubaddressBalanceError
+                 ? L10n.t("Selected subaddress balance unavailable. Try again before sending.")
+                 : L10n.t("Checking selected subaddress balance…"))
+                .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
+                .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
         }
     }
 
@@ -288,6 +274,7 @@ struct SendView: View {
                     .accessibilityLabel(L10n.t("To address"))
 
                 Button {
+                    invalidatePreview()
                     showScanner = true
                 } label: {
                     Image(systemName: "qrcode.viewfinder")
@@ -305,7 +292,7 @@ struct SendView: View {
             .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
             .overlay(
                 RoundedRectangle(cornerRadius: fieldCorner)
-                    .stroke(classicPalette?.border ?? Color(.separator), lineWidth: classicUI ? 1 : 1)
+                    .stroke(classicPalette?.border ?? Color(.separator))
             )
             .cornerRadius(fieldCorner)
         }
@@ -313,41 +300,56 @@ struct SendView: View {
 
     private var amountField: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(L10n.t("Amount"))
-                .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
-                .foregroundStyle(classicPalette?.primaryText ?? .primary)
-
-            AmountUnitField(
-                text: $amountXMR,
-                mode: $amountInputMode,
-                rate: fiatPrices.displayRate,
-                placeholder: "0.0",
-                accessibilityLabel: L10n.t("Amount"),
-                classicUI: classicUI,
-                classicPalette: classicPalette
-            )
-            .padding(12)
-            .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: fieldCorner)
-                    .stroke(classicPalette?.border ?? Color(.separator), lineWidth: classicUI ? 1 : 1)
-            )
-            .cornerRadius(fieldCorner)
+            HStack {
+                Text(L10n.t("Amount"))
+                    .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
+                    .foregroundStyle(classicPalette?.primaryText ?? .primary)
+                Spacer()
+                Toggle(isOn: $isMaxMode) {
+                    Text(L10n.t("Max"))
+                        .font(classicUI ? .system(.subheadline, design: .monospaced).bold() : .subheadline.bold())
+                        .frame(minWidth: 44, minHeight: 30)
+                }
+                .toggleStyle(.button)
+                .accessibilityLabel(L10n.t("Send Max"))
+            }
 
             if isMaxMode {
                 Text(L10n.t("Send Max mode: Confirm will sweep all unlocked after fee."))
-                    .font(.caption)
-                    .foregroundStyle(classicPalette?.accent ?? .secondary)
-            }
-            if let amount = parsedAmountPiconero(),
-               let secondary = AmountUnitParsing.secondaryLine(
-                piconero: amount,
-                mode: amountInputMode,
-                rate: fiatPrices.displayRate
-               ) {
-                Text(secondary)
-                    .font(.caption)
-                    .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+                    .font(classicUI ? .system(.subheadline, design: .monospaced) : .subheadline)
+                    .foregroundStyle(classicPalette?.primaryText ?? .primary)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .background((classicPalette?.accent ?? .accentColor).opacity(0.1),
+                                in: RoundedRectangle(cornerRadius: fieldCorner))
+            } else {
+                AmountUnitField(
+                    text: $amountXMR,
+                    mode: $amountInputMode,
+                    rate: fiatPrices.displayRate,
+                    placeholder: "0.0",
+                    accessibilityLabel: L10n.t("Amount"),
+                    classicUI: classicUI,
+                    classicPalette: classicPalette
+                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .frame(minHeight: 52)
+                .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: fieldCorner)
+                        .stroke(classicPalette?.border ?? Color(.separator))
+                )
+                .cornerRadius(fieldCorner)
+
+                if let amount = parsedAmountPiconero(),
+                   let secondary = AmountUnitParsing.secondaryLine(
+                    piconero: amount, mode: amountInputMode, rate: fiatPrices.displayRate
+                   ) {
+                    Text(secondary)
+                        .font(.caption)
+                        .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+                }
             }
         }
     }
@@ -386,74 +388,101 @@ struct SendView: View {
         }
     }
 
-    @ViewBuilder
-    private func confirmSection(fee: UInt64) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(classicUI ? L10n.t("Confirm").uppercased() : L10n.t("Confirm"))
-                .font(classicUI ? .system(.headline, design: .monospaced).weight(.bold) : .headline)
+    private func reviewSheet(_ payment: PaymentReview) -> some View {
+        NavigationStack {
+            AdaptiveFormScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.t("To address"))
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(verbatim: payment.intent.destination)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+
+                    VStack(alignment: .leading, spacing: 16) {
+                        reviewAmount(payment.intent.maximum ? L10n.t("Preview amount (max)") : L10n.t("Amount"),
+                                     piconero: payment.amount)
+                        reviewAmount(L10n.t("Estimated fee"), piconero: payment.fee)
+                        Divider()
+                        reviewAmount(L10n.t("Total (amount + fee)"), piconero: safeAdd(payment.amount, payment.fee))
+                            .fontWeight(.semibold)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(classicPalette?.panel ?? Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: classicUI ? 4 : 16))
+
+                    if payment.intent.maximum {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L10n.t("Send Max mode: Confirm will sweep all unlocked after fee."))
+                            Text(L10n.t("Final amount is recalculated at send time."))
+                        }
+                        .font(.subheadline)
+                    }
+                    if let minor = payment.intent.source {
+                        Text(L10n.format("Subaddress %lld", Int64(minor)))
+                            .font(.subheadline)
+                    }
+                    Text(policyText())
+                        .font(.footnote)
+                        .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+
+                    let confirmTitle = payment.intent.maximum ? L10n.t("Confirm Send Max") : L10n.t("Confirm Send")
+                    primaryButton(isSending ? L10n.t("Sending...") : confirmTitle) {
+                        guard !isSending, isCurrent(payment) else { return }
+                        isSending = true
+                        Task { await performSend(payment) }
+                    }
+                    .disabled(isSending || !isCurrent(payment))
+                }
+                .fontDesign(classicUI ? .monospaced : .default)
                 .foregroundStyle(classicPalette?.primaryText ?? .primary)
-
-            if isMaxMode, let amt = parsedAmountPiconero() {
-                HStack {
-                    Text(L10n.t("Preview amount (max)"))
-                    Spacer()
-                    Text(viewModel.formatExactPiconero(amt))
-                        .font(.system(.caption, design: .monospaced))
+                .padding(20)
+                .frame(maxWidth: 540)
+            }
+            .background((classicPalette?.background ?? Color(.systemBackground)).ignoresSafeArea())
+            .navigationTitle(L10n.neon("Review Payment", classicUI: classicUI))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.t("Cancel"), role: .cancel) { invalidatePreview() }
+                        .disabled(isSending)
                 }
-                FiatApproxText(
-                    piconero: amt,
-                    rate: fiatPrices.displayRate,
-                    color: classicPalette?.secondaryText ?? .secondary
-                )
             }
-            HStack {
-                Text("Estimated fee")
-                Spacer()
-                Text(viewModel.formatExactPiconero(fee))
-                    .font(.system(.caption, design: .monospaced))
-            }
-            FiatApproxText(
-                piconero: fee,
-                rate: fiatPrices.displayRate,
-                color: classicPalette?.secondaryText ?? .secondary
-            )
-            if let amt = parsedAmountPiconero() {
-                HStack {
-                    Text(L10n.t("Total (amount + fee)"))
-                    Spacer()
-                    let total = safeAdd(amt, fee)
-                    Text(viewModel.formatExactPiconero(total))
-                        .font(.system(.caption, design: .monospaced))
-                }
-                FiatApproxText(
-                    piconero: safeAdd(amt, fee),
-                    rate: fiatPrices.displayRate,
-                    color: classicPalette?.secondaryText ?? .secondary
-                )
-            }
-
-            Text(toAddress)
-                .font(.system(.caption2, design: .monospaced))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
         }
-        .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: classicUI ? 4 : 16)
-                .stroke(classicPalette?.border ?? Color.clear, lineWidth: classicUI ? 1 : 0)
-        )
-        .cornerRadius(classicUI ? 4 : 16)
+    }
+
+    private func reviewAmount(_ label: String, piconero: UInt64) -> some View {
+        let title = Text(label).foregroundStyle(classicPalette?.secondaryText ?? .secondary)
+        let amount = Text(viewModel.formatExactPiconero(piconero)).monospacedDigit()
+        return VStack(alignment: .trailing, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    title.fixedSize()
+                    Spacer(minLength: 12)
+                    amount.fixedSize()
+                }
+                VStack(alignment: .trailing, spacing: 4) {
+                    title.frame(maxWidth: .infinity, alignment: .leading)
+                    amount
+                }
+            }
+            FiatApproxText(piconero: piconero, rate: fiatPrices.displayRate,
+                           color: classicPalette?.secondaryText ?? .secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
     private func sentSection(txid: String, fee: UInt64) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(classicUI ? L10n.t("Sent").uppercased() : L10n.t("Sent"))
+            Label(L10n.neon("Sent", classicUI: classicUI), systemImage: "checkmark.circle.fill")
                 .font(classicUI ? .system(.headline, design: .monospaced).weight(.bold) : .headline)
-                .foregroundStyle(classicPalette?.primaryText ?? .primary)
+                .foregroundStyle(classicPalette?.success ?? .green)
+                .accessibilityAddTraits(.isHeader)
 
             HStack {
                 Text("TXID")
@@ -465,7 +494,7 @@ struct SendView: View {
             HStack {
                 Text("Fee")
                 Spacer()
-                Text(viewModel.formatExactPiconero(fee))
+                Text(walletAmountsHidden ? L10n.t("Amounts hidden") : viewModel.formatExactPiconero(fee))
                     .font(.system(.caption, design: .monospaced))
             }
         }
@@ -479,248 +508,161 @@ struct SendView: View {
         .cornerRadius(classicUI ? 4 : 16)
     }
 
-    private var actionButtons: some View {
-        VStack(spacing: 12) {
-            Text(classicUI ? L10n.t("Actions").uppercased() : L10n.t("Actions"))
-                .font(classicUI ? .system(.caption, design: .monospaced).weight(.semibold) : .caption)
-                .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder
+    private func primaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        if classicUI, let palette = classicPalette {
+            Button(action: action) {
+                Text(title)
+                    .neonCTAStyle(classicUI: true, palette: palette)
+            }
+            .buttonStyle(.plain)
+        } else {
+            Button(action: action) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(classicPalette?.ctaText ?? .white)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+    }
 
+    private var reviewAction: some View {
+        VStack(alignment: .leading, spacing: 12) {
             if viewModel.isRefreshing {
                 Text(L10n.t("Wait for wallet sync to finish before preparing a send."))
                     .font(classicUI ? .system(.caption, design: .monospaced) : .caption)
                     .foregroundStyle(classicPalette?.secondaryText ?? .secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            if classicUI, let palette = classicPalette {
-                Button {
-                    Task { await estimateFee() }
-                } label: {
-                    Text(isEstimating && !isMaxMode ? L10n.t("Estimating...") : L10n.t("Preview Fee"))
-                }
-                .buttonStyle(NeonSecondaryButtonStyle(palette: palette))
-                .disabled(viewModel.isRefreshing || isEstimating || isSending || parsedAmountPiconero() == nil || !looksLikeAddress(toAddress))
-
-                Button {
-                    showSendConfirmation = true
-                } label: {
-                    Text(isSending && !isMaxMode ? L10n.t("Sending...") : L10n.t("Send"))
-                        .neonCTAStyle(classicUI: true, palette: palette)
-                }
-                .buttonStyle(.plain)
-                .disabled(isEstimating || isSending || !canSendExact())
-
-                Button {
-                    Task { await sendMax() }
-                } label: {
-                    Text(isEstimating ? L10n.t("Estimating...") : L10n.t("Preview Send Max"))
-                }
-                .buttonStyle(NeonSecondaryButtonStyle(palette: palette))
-                .disabled(viewModel.isRefreshing || isEstimating || isSending || !looksLikeAddress(toAddress))
-
-                Button {
-                    showSendConfirmation = true
-                } label: {
-                    Text(isSending && isMaxMode ? L10n.t("Sending...") : L10n.t("Send Max"))
-                        .neonCTAStyle(classicUI: true, palette: palette)
-                }
-                .buttonStyle(.plain)
-                .disabled(isEstimating || isSending || !canSendMax())
-            } else {
-                Button {
-                    Task { await estimateFee() }
-                } label: {
-                    Text(isEstimating && !isMaxMode ? L10n.t("Estimating...") : L10n.t("Preview Fee"))
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isRefreshing || isEstimating || isSending || parsedAmountPiconero() == nil || !looksLikeAddress(toAddress))
-
-                Button {
-                    showSendConfirmation = true
-                } label: {
-                    Text(isSending && !isMaxMode ? L10n.t("Sending...") : L10n.t("Send"))
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isEstimating || isSending || !canSendExact())
-
-                Button {
-                    Task { await sendMax() }
-                } label: {
-                    Text(isEstimating ? L10n.t("Estimating...") : L10n.t("Preview Send Max"))
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isRefreshing || isEstimating || isSending || !looksLikeAddress(toAddress))
-
-                Button {
-                    showSendConfirmation = true
-                } label: {
-                    Text(isSending && isMaxMode ? L10n.t("Sending...") : L10n.t("Send Max"))
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isEstimating || isSending || !canSendMax())
-            }
+            let title = previewTask == nil ? L10n.t("Review Payment") : L10n.t("Estimating...")
+            primaryButton(isSending ? L10n.t("Sending...") : title, action: startReview)
+                .disabled(!canReview)
         }
     }
 
     // MARK: - Actions
 
-    private func currentPreviewIntent(maximum: Bool? = nil) -> SendPreviewIntent {
-        let maxMode = maximum ?? isMaxMode
-        return SendPreviewIntent(destination: toAddress.trimmingCharacters(in: .whitespacesAndNewlines),
-            amount: maxMode ? nil : parsedAmountPiconero(), session: viewModel.historySession.uuidString,
+    private func currentPreviewIntent() -> SendPreviewIntent {
+        SendPreviewIntent(destination: toAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+            amount: isMaxMode ? nil : parsedAmountPiconero(), session: viewModel.historySession.uuidString,
             node: MoneroConfig.broadcastNodeURL() + "|" + MoneroConfig.networkPolicy.rawValue + "|" + (MoneroConfig.i2pHTTPProxyAddress ?? ""),
-            source: sendFromSubaddressEnabled ? fromSubaddressMinor : nil, maximum: maxMode)
+            source: sendFromSubaddressEnabled ? fromSubaddressMinor : nil, maximum: isMaxMode)
+    }
+
+    private var canReview: Bool {
+        viewModel.walletActionsReady && !viewModel.isRefreshing && !isSending && previewTask == nil
+            && review == nil && looksLikeAddress(toAddress)
+            && (isMaxMode || ((parsedAmountPiconero() ?? 0) > 0 && availablePiconero() != nil))
     }
 
     private func invalidatePreview() {
         previewEpoch &+= 1
-        feePreviewTask?.cancel(); sweepPreviewTask?.cancel()
-        estimatedFeePiconero = nil; approvedIntent = nil; pendingIntent = nil; previewReady = false
-        isEstimating = false; showSendConfirmation = false
+        previewTask?.cancel()
+        previewTask = nil
+        review = nil
     }
 
-    private func estimateFee() async {
-        guard !viewModel.isRefreshing else {
-            errorMessage = L10n.t("Wait for wallet sync to finish before preparing a send.")
-            return
-        }
-        let walletId = await walletManager.getCurrentWalletId() ?? "(none)"
-        WalletDiagnostics.log("🧭 UI action: estimateFee tapped wallet_id=\(walletId) isMaxMode=\(isMaxMode) sendFromSubaddressEnabled=\(sendFromSubaddressEnabled) fromSubaddressMinor=\(fromSubaddressMinor) amountXMR=\(amountXMR) toAddress_prefix=\(String(toAddress.prefix(12)))")
-
-        // Cancel any previous fee preview and start a new one.
-        feePreviewTask?.cancel()
-        sweepPreviewTask?.cancel()
-
+    private func startReview() {
+        guard canReview, scenePhase == .active else { return }
         invalidatePreview()
-        isMaxMode = false
-        let intent = currentPreviewIntent(maximum: false)
-        pendingIntent = intent
+        let intent = currentPreviewIntent()
         let epoch = previewEpoch
-        isEstimating = true
-        feePreviewTask = Task {
-            // Small debounce to coalesce rapid taps / state changes.
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            if Task.isCancelled { return }
+        errorMessage = nil
+        infoMessage = nil
+        sentTxid = nil
+        sentFeePiconero = nil
 
-            guard let amountPico = intent.amount,
-                  let ring = parsedRingLen(),
-                  looksLikeAddress(intent.destination) else {
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                    errorMessage = L10n.t("Enter a valid address and amount.")
-                    previewReady = false
-                    isEstimating = false
-                }
-                return
+        previewTask = Task {
+            defer {
+                if previewEpoch == epoch { previewTask = nil }
             }
-
-            await MainActor.run {
-                errorMessage = nil
-                infoMessage = nil
-                isEstimating = true
-                estimatedFeePiconero = nil
-                previewReady = false
-                // If the user is previewing a specific amount, we are not in "Send Max" (sweep) mode.
-                isMaxMode = false
-            }
-
             do {
+                let amount: UInt64
                 let fee: UInt64
-                if intent.source != nil {
-                    fee = try await walletManager.previewFee(
-                        fromSubaddressMinor: intent.source ?? 0,
-                        toAddress: intent.destination,
-                        amountPiconero: amountPico,
-                        ringLen: ring
-                    )
-                    if Task.isCancelled { return }
-                    await MainActor.run {
-                        guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                        infoMessage = L10n.t("Fee estimated (inputs constrained to selected subaddress).")
+                if intent.maximum {
+                    if let minor = intent.source {
+                        (amount, fee) = try await walletManager.previewSweep(
+                            fromSubaddressMinor: minor, toAddress: intent.destination, ringLen: ringLength)
+                    } else {
+                        (amount, fee) = try await walletManager.previewSweep(
+                            toAddress: intent.destination, ringLen: ringLength)
                     }
                 } else {
-                    fee = try await walletManager.previewFee(toAddress: intent.destination, amountPiconero: amountPico, ringLen: ring)
-                    if Task.isCancelled { return }
-                    await MainActor.run {
-                        guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                        infoMessage = L10n.t("Fee estimated using broadcast policy.")
+                    guard let exact = intent.amount, exact > 0 else { return }
+                    amount = exact
+                    if let minor = intent.source {
+                        fee = try await walletManager.previewFee(
+                            fromSubaddressMinor: minor, toAddress: intent.destination,
+                            amountPiconero: exact, ringLen: ringLength)
+                    } else {
+                        fee = try await walletManager.previewFee(
+                            toAddress: intent.destination, amountPiconero: exact, ringLen: ringLength)
                     }
                 }
 
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                    approvedIntent = intent
-                    estimatedFeePiconero = fee
-                    previewReady = true
+                guard !Task.isCancelled, epoch == previewEpoch, currentPreviewIntent() == intent,
+                      scenePhase == .active, viewModel.walletActionsReady, !viewModel.isRefreshing else { return }
+                guard amount > 0 else {
+                    errorMessage = L10n.t("No unlocked balance available to send after fee.")
+                    return
                 }
+                let payment = PaymentReview(id: epoch, intent: intent, amount: amount, fee: fee)
+                guard checkBalance(payment) else { return }
+                review = payment
             } catch {
-                if Task.isCancelled { return }
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                    previewReady = false
-                    errorMessage = L10n.format("Fee preview failed: %@", error.localizedDescription)
-                }
-            }
-
-            await MainActor.run {
-                guard previewEpoch == epoch else { return }
-                isEstimating = false
+                guard !Task.isCancelled, epoch == previewEpoch, currentPreviewIntent() == intent else { return }
+                errorMessage = L10n.format("Fee preview failed: %@", error.localizedDescription)
             }
         }
-
-        // Keep API signature; caller awaits immediately, but work happens in the managed task.
-        await feePreviewTask?.value
     }
 
-    private func performSend() async {
-        // Freeze the approved intent before authentication or any other suspension point.
-        defer { isSending = false }
-        guard !viewModel.isRefreshing else {
-            errorMessage = L10n.t("Wait for wallet sync to finish before sending.")
-            return
+    private func checkBalance(_ payment: PaymentReview) -> Bool {
+        if payment.intent.maximum { return true }
+        guard let available = availablePiconero() else {
+            errorMessage = L10n.t("Selected subaddress balance unavailable. Try again before sending.")
+            return false
         }
-        guard let ring = parsedRingLen(),
-              looksLikeAddress(toAddress) else {
-            errorMessage = L10n.t("Enter a valid address and amount.")
-            return
+        guard SendSafety.hasUnlockedForExactSend(
+            amountPiconero: payment.amount, feePiconero: payment.fee, unlockedPiconero: available
+        ) else {
+            errorMessage = L10n.t("Insufficient unlocked balance for amount + fee.")
+            return false
         }
-        guard previewReady, approvedIntent == currentPreviewIntent(), let approvedMaxFee = estimatedFeePiconero,
-              let approvedAmount = parsedAmountPiconero() else {
+        return true
+    }
+
+    private func isCurrent(_ payment: PaymentReview) -> Bool {
+        review == payment && previewEpoch == payment.id && currentPreviewIntent() == payment.intent
+            && viewModel.walletActionsReady && !viewModel.isRefreshing && scenePhase != .background
+    }
+
+    private func performSend(_ payment: PaymentReview) async {
+        defer {
+            invalidatePreview()
+            isSending = false
+        }
+        guard isCurrent(payment) else {
             errorMessage = L10n.t("Preview the fee before sending.")
             return
         }
-        let destination = toAddress
-        let sendMax = isMaxMode
-        let filtered = sendFromSubaddressEnabled
-        let minor = fromSubaddressMinor
-
-        errorMessage = nil
-        infoMessage = nil
-        isSending = true
-        sentTxid = nil
-        sentFeePiconero = nil
+        let approvedDraft = form.wrappedValue
+        let destination = payment.intent.destination
+        let approvedMaxFee = payment.fee
+        let ring = ringLength
         var sendAttempted = false
 
         do {
             try await viewModel.authenticateForSensitiveAction(prompt: L10n.t("Authenticate to send Monero"))
-            guard approvedIntent == currentPreviewIntent() else {
+            guard isCurrent(payment) else {
                 errorMessage = L10n.t("Preview the fee before sending.")
                 return
             }
-            if sendMax {
+            guard checkBalance(payment) else { return }
+            if payment.intent.maximum {
                 // Recalculate, but never relay a fee above the user's approved ceiling.
                 let result: (txid: String, amount: UInt64, fee: UInt64)
-                if filtered {
+                if let minor = payment.intent.source {
                     sendAttempted = true
                     result = try await walletManager.sweep(fromSubaddressMinor: minor, toAddress: destination, approvedMaxFee: approvedMaxFee, ringLen: ring)
                     infoMessage = L10n.format("Swept max spendable from selected subaddress via %@.", policyText())
@@ -734,33 +676,12 @@ struct SendView: View {
                 sentFeePiconero = result.fee
                 AppHaptics.success()
                 SendSounds.success()
-                estimatedFeePiconero = result.fee
                 FiatPriceService.shared.recordSend(txid: result.txid)
 
-                // Keep UI honest: set the amount field to what was actually sent.
-                suppressAmountChangeClearingMaxMode = true
-                setAmountFieldToXmrPiconero(result.amount)
-                isMaxMode = false
             } else {
-                let amountPico = approvedAmount
-
-                // Balance sanity check for exact-amount sends.
-                // If sending from a subaddress, validate against that subaddress's unlocked balance.
-                guard let available = availablePiconero() else {
-                    errorMessage = L10n.t("Selected subaddress balance unavailable. Try again before sending.")
-                    return
-                }
-                if !SendSafety.hasUnlockedForExactSend(
-                    amountPiconero: amountPico,
-                    feePiconero: approvedMaxFee,
-                    unlockedPiconero: available
-                ) {
-                    errorMessage = L10n.t("Insufficient unlocked balance for amount + fee.")
-                    return
-                }
-
+                let amountPico = payment.amount
                 let result: (txid: String, fee: UInt64)
-                if filtered {
+                if let minor = payment.intent.source {
                     sendAttempted = true
                     result = try await walletManager.send(
                         fromSubaddressMinor: minor,
@@ -780,17 +701,24 @@ struct SendView: View {
                 sentFeePiconero = result.fee
                 AppHaptics.success()
                 SendSounds.success()
-                estimatedFeePiconero = result.fee
                 FiatPriceService.shared.recordSend(txid: result.txid)
             }
 
-            // Refresh balance after send
+            // Clear only the draft that was sent. A new wallet may have opened during relay.
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
+            if form.wrappedValue == approvedDraft {
+                amountXMR = ""
+                amountInputMode = .xmr
+                isMaxMode = false
+                toAddress = ""
+                paymentRecipientName = ""
+                paymentDescription = ""
+            }
+            review = nil
             await viewModel.updateBalance()
             await refreshSubaddressBalanceIfNeeded()
         } catch let recovered as SendSafety.PreviousPaymentRecovered {
             let txid = recovered.txid
-            estimatedFeePiconero = nil
-            previewReady = false
             infoMessage = L10n.t("Previous payment recovered. The new payment was not sent. Preview it again.") + "\nTXID: \(txid)"
             await viewModel.updateBalance()
         } catch is SendSafety.FeeApprovalError {
@@ -798,8 +726,6 @@ struct SendView: View {
                 AppHaptics.failure()
                 SendSounds.failure()
             }
-            estimatedFeePiconero = nil
-            previewReady = false
             errorMessage = L10n.t("The network fee increased. Nothing was broadcast. Preview the fee and confirm again.")
         } catch {
             let authMessage = authRetryMessage(for: error)
@@ -827,10 +753,6 @@ struct SendView: View {
 
     // MARK: - Helpers
 
-    private func parsedRingLen() -> UInt8? {
-        16
-    }
-
     private func parsedAmountPiconero() -> UInt64? {
         AmountUnitParsing.piconero(text: amountXMR, mode: amountInputMode, rate: fiatPrices.displayRate)
     }
@@ -838,22 +760,6 @@ struct SendView: View {
     private func setAmountFieldToXmrPiconero(_ piconero: UInt64) {
         amountInputMode = .xmr
         amountXMR = FiatEstimate.formatXmrForInput(piconero: piconero)
-    }
-
-    private func canSend() -> Bool {
-        guard !viewModel.isRefreshing, !isSending, !isEstimating else { return false }
-        guard parsedAmountPiconero() != nil, parsedRingLen() != nil else { return false }
-        guard looksLikeAddress(toAddress) else { return false }
-        guard previewReady, approvedIntent == currentPreviewIntent(), estimatedFeePiconero != nil else { return false }
-        return true
-    }
-
-    private func canSendExact() -> Bool {
-        canSend() && !isMaxMode && (!sendFromSubaddressEnabled || subaddressUnlockedOverride != nil)
-    }
-
-    private func canSendMax() -> Bool {
-        canSend() && isMaxMode
     }
 
     private func looksLikeAddress(_ addr: String) -> Bool {
@@ -887,8 +793,7 @@ struct SendView: View {
             errorMessage = L10n.t("Invalid QR code. Expected Monero address or payment URI.")
         }
 
-        estimatedFeePiconero = nil
-        previewReady = false
+        invalidatePreview()
         isMaxMode = false
     }
 
@@ -914,156 +819,15 @@ struct SendView: View {
             suppressDestinationChange = false
         }
         if let amount = parsed.amountXmr, let pico = XmrAmount.parsePiconero(amount) {
-            suppressAmountChangeClearingMaxMode = true
             setAmountFieldToXmrPiconero(pico)
         }
         paymentDescription = parsed.txDescription ?? ""
         paymentRecipientName = parsed.recipientName ?? ""
 
         isMaxMode = false
-        estimatedFeePiconero = nil
-        previewReady = false
+        invalidatePreview()
         errorMessage = nil
         infoMessage = successMessage
-    }
-
-    private func confirmationMessage() -> String {
-        let destination = toAddress.isEmpty ? L10n.t("Unknown address") : toAddress
-        if isMaxMode, let fee = estimatedFeePiconero, let amount = parsedAmountPiconero() {
-            var message = L10n.format(
-                "Send maximum spendable after fee to %@.\nPreview amount: %@\nEstimated fee: %@\nFinal amount is recalculated at send time.",
-                destination,
-                viewModel.formatExactPiconero(amount),
-                viewModel.formatExactPiconero(fee)
-            )
-            let now = Int64(Date().timeIntervalSince1970 * 1000)
-            if let amountFiat = FiatEstimate.liveApproxText(piconero: amount, rate: fiatPrices.displayRate, nowMs: now) {
-                message += L10n.format("\nAmount %@", amountFiat)
-            }
-            if let feeFiat = FiatEstimate.liveApproxText(piconero: fee, rate: fiatPrices.displayRate, nowMs: now) {
-                message += L10n.format("\nFee %@", feeFiat)
-            }
-            return message
-        }
-        if let fee = estimatedFeePiconero, let amount = parsedAmountPiconero() {
-            let total = safeAdd(amount, fee)
-            var message = L10n.format(
-                "Send %@ to %@.\nFee: %@\nTotal: %@",
-                viewModel.formatExactPiconero(amount),
-                destination,
-                viewModel.formatExactPiconero(fee),
-                viewModel.formatExactPiconero(total)
-            )
-            let now = Int64(Date().timeIntervalSince1970 * 1000)
-            if let amountFiat = FiatEstimate.liveApproxText(piconero: amount, rate: fiatPrices.displayRate, nowMs: now) {
-                message += L10n.format("\nAmount %@", amountFiat)
-            }
-            if let feeFiat = FiatEstimate.liveApproxText(piconero: fee, rate: fiatPrices.displayRate, nowMs: now) {
-                message += L10n.format("\nFee %@", feeFiat)
-            }
-            return message
-        }
-        return L10n.format("Preview the fee before sending to %@.", destination)
-    }
-
-    /// Preview maximum spendable amount, then keep sweep mode until Confirm runs `sweep()`.
-    private func sendMax() async {
-        guard !viewModel.isRefreshing else {
-            errorMessage = L10n.t("Wait for wallet sync to finish before preparing a send.")
-            return
-        }
-        let walletId = await walletManager.getCurrentWalletId() ?? "(none)"
-        WalletDiagnostics.log("🧭 UI action: sendMax tapped wallet_id=\(walletId) isMaxMode=\(isMaxMode) sendFromSubaddressEnabled=\(sendFromSubaddressEnabled) fromSubaddressMinor=\(fromSubaddressMinor) amountXMR_before=\(amountXMR) toAddress_prefix=\(String(toAddress.prefix(12)))")
-
-        // Cancel any previous sweep preview and start a new one.
-        sweepPreviewTask?.cancel()
-        feePreviewTask?.cancel()
-
-        invalidatePreview()
-        isMaxMode = true
-        let intent = currentPreviewIntent(maximum: true)
-        pendingIntent = intent
-        let epoch = previewEpoch
-        isEstimating = true
-        sweepPreviewTask = Task {
-            // Small debounce to coalesce rapid taps / state changes.
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if Task.isCancelled { return }
-
-            await MainActor.run {
-                errorMessage = nil
-                infoMessage = nil
-                isEstimating = true
-                estimatedFeePiconero = nil
-                previewReady = false
-            }
-
-            guard looksLikeAddress(intent.destination) else {
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                    errorMessage = L10n.t("Enter a valid address.")
-                    isEstimating = false
-                    isMaxMode = false
-                }
-                return
-            }
-
-            let ring = parsedRingLen() ?? 16
-
-            do {
-                let res: (amount: UInt64, fee: UInt64)
-                if intent.source != nil {
-                    res = try await walletManager.previewSweep(fromSubaddressMinor: intent.source ?? 0, toAddress: intent.destination, ringLen: ring)
-                } else {
-                    res = try await walletManager.previewSweep(toAddress: intent.destination, ringLen: ring)
-                }
-
-                if Task.isCancelled {
-                    await MainActor.run { if previewEpoch == epoch { isEstimating = false } }
-                    return
-                }
-
-                let amount = res.amount
-                let fee = res.fee
-
-                guard amount > 0 else {
-                    await MainActor.run {
-                        guard previewEpoch == epoch, currentPreviewIntent(maximum: true) == intent else { return }
-                        errorMessage = L10n.t("No unlocked balance available to send after fee.")
-                        isMaxMode = false
-                        previewReady = false
-                        isEstimating = false
-                    }
-                    return
-                }
-
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent(maximum: true) == intent else { return }
-                    approvedIntent = intent
-                    estimatedFeePiconero = fee
-                    previewReady = true
-                    suppressAmountChangeClearingMaxMode = true
-                    setAmountFieldToXmrPiconero(amount)
-                    isMaxMode = true
-                    infoMessage = L10n.t("Max preview ready. Confirm Send Max will sweep all unlocked after fee.")
-                    isEstimating = false
-                }
-            } catch {
-                if Task.isCancelled {
-                    await MainActor.run { if previewEpoch == epoch { isEstimating = false } }
-                    return
-                }
-                await MainActor.run {
-                    guard previewEpoch == epoch, currentPreviewIntent() == intent else { return }
-                    previewReady = false
-                    isMaxMode = false
-                    isEstimating = false
-                    errorMessage = L10n.format("Fee preview failed: %@", error.localizedDescription)
-                }
-            }
-        }
-
-        await sweepPreviewTask?.value
     }
 }
 

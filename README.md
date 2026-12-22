@@ -48,10 +48,17 @@ Xcode resolves `MoneroWalletCoreFFI` at the release-candidate revision recorded 
 - Optional Face ID / Touch ID for unlock and send
 - Techno Theme toggle (on = neon terminal look; off/default = standard look)
 - Clearnet / I2P / hybrid node routing
-- Sync status with honest tip/scanned progress; node errors surface when refresh fails
-- Receive: QR, copy address, copy payment URI when an amount is set, subaddresses
-- Send / send-max with fee preview; prepare → durable persist → relay under the hood
-- Transaction details with copy txid and optional explorer link
+- Sync status shows scan progress and an estimated time remaining once the scan rate is steady.
+- Use the eye button to hide balances, fiat estimates and transaction amounts. Payment reviews,
+  entered amounts and CSV exports still show exact values.
+- Receive shows the QR code next to the actions for copying the address and sharing a payment request.
+- Use **Review Payment** to check the destination, amount, fee and total before confirming.
+  **Max** sends the unlocked balance after fees. The amount is recalculated at send time.
+- Open a transaction to see its fee, copy the transaction ID or open the explorer.
+  Wide windows show transaction details alongside the list.
+- Swipe a transaction in the full list or use its context menu to copy the transaction ID.
+- In the Mac Catalyst sidebar, use ⌘1 for Wallet, ⌘2 for Transactions, ⌘3 for Receive,
+  ⌘4 for Send and ⌘, for Settings. With biometric protection enabled, ⌘L locks the wallet.
 
 ## Adaptive layout testing
 
