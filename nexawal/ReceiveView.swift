@@ -22,8 +22,6 @@ struct ReceiveView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private let addressFont = Font.system(.caption, design: .monospaced)
-
     init(viewModel: WalletViewModel, draft: Binding<ReceiveFormDraft>) {
         self.viewModel = viewModel
         _amountInput = draft.amount
@@ -170,10 +168,7 @@ struct ReceiveView: View {
             actionSection(address: address, uri: uri)
                 .disabled(address.isEmpty)
 
-            Text(verbatim: uri)
-                .font(addressFont)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundColor(classicPalette?.primaryText ?? .primary)
+            PaymentAddressText(value: uri, style: .caption1, color: classicPalette?.primaryText ?? .primary)
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(classicPalette?.panel ?? Color(.secondarySystemBackground))
@@ -182,7 +177,6 @@ struct ReceiveView: View {
                         .stroke(classicPalette?.border ?? Color.clear, lineWidth: classicUI ? 1 : 0)
                 )
                 .cornerRadius(classicUI ? 4 : 8)
-                .textSelection(.enabled)
         }
     }
 
@@ -282,10 +276,11 @@ struct ReceiveView: View {
             .accessibilityLabel(L10n.t("Copy Address"))
 
             ShareLink(item: uri) {
-                Label(L10n.t("Share Payment Link"), systemImage: "square.and.arrow.up")
+                Label(L10n.t("Share"), systemImage: "square.and.arrow.up")
                     .frame(maxWidth: .infinity, minHeight: 32)
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel(L10n.t("Share Payment Link"))
         }
         .font(classicUI ? .system(.subheadline, design: .monospaced).weight(.semibold) : .subheadline.weight(.semibold))
         .buttonBorderShape(.capsule)
@@ -315,6 +310,41 @@ struct ReceiveView: View {
 }
 
 // MARK: - QR Code Rendering
+
+/// An address can span several lines. Automatic hyphens would look like part of
+/// the address, and inserting manual breaks would change the selected text.
+struct PaymentAddressText: UIViewRepresentable {
+    let value: String
+    let style: UIFont.TextStyle
+    let color: Color
+
+    func makeUIView(context: Context) -> UITextView {
+        let text = UITextView()
+        text.isEditable = false
+        text.isSelectable = true
+        text.isScrollEnabled = false
+        text.backgroundColor = .clear
+        text.textContainerInset = .zero
+        text.textContainer.lineFragmentPadding = 0
+        text.textContainer.lineBreakMode = .byCharWrapping
+        text.adjustsFontForContentSizeCategory = true
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return text
+    }
+
+    func updateUIView(_ text: UITextView, context: Context) {
+        let size = UIFont.preferredFont(forTextStyle: style, compatibleWith: text.traitCollection).pointSize
+        text.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+        text.textColor = UIColor(color)
+        if text.text != value { text.text = value }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width > 0, width.isFinite else { return nil }
+        let fit = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(fit.height))
+    }
+}
 
 private struct QRCodeView: View {
     let message: String

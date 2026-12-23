@@ -126,8 +126,7 @@ struct ContentView: View {
         }
         .onChange(of: viewModel.historySession) { _, _ in
             // A new wallet or explicit rescan invalidates the old recipient/payment context.
-            // Ordinary Face ID relocks do not change historySession, so the draft and its
-            // in-memory preview can finish and remain visible through that relock.
+            // An ordinary relock preserves drafts. SendView separately invalidates approval.
             sendDraft = SendFormDraft()
             receiveDraft = ReceiveFormDraft()
         }
@@ -402,45 +401,48 @@ struct MainTabView: View {
     private var technoSidebar: some View {
         let palette = classicPalette ?? ClassicPalette.resolve(colorScheme: .dark)
         return VStack(alignment: .leading, spacing: 0) {
-            Text("nexawal")
-                .font(.system(.title3, design: .monospaced).weight(.bold))
-                .foregroundStyle(palette.accent)
-                .padding(.horizontal, 16)
-                .padding(.top, 18)
-                .padding(.bottom, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("nexawal")
+                        .font(.system(.title3, design: .monospaced).weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 18)
+                        .padding(.bottom, 12)
 
-            ForEach(tabs, id: \.self) { tab in
-                let selected = selectedTab == tab
-                Button {
-                    selectedTab = tab
-                    viewModel.noteUserInteraction()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: tab.systemImage)
-                            .font(.system(size: 17, weight: selected ? .semibold : .regular))
-                            .frame(width: 22, alignment: .center)
-                        Text(tab.neonTitle)
-                            .font(.system(.body, design: .monospaced).weight(selected ? .semibold : .regular))
-                        Spacer(minLength: 0)
+                    ForEach(tabs, id: \.self) { tab in
+                        let selected = selectedTab == tab
+                        Button {
+                            selectedTab = tab
+                            viewModel.noteUserInteraction()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.system(size: 17, weight: selected ? .semibold : .regular))
+                                    .frame(width: 22, alignment: .center)
+                                Text(tab.neonTitle)
+                                    .font(.system(.body, design: .monospaced).weight(selected ? .semibold : .regular))
+                                Spacer(minLength: 0)
+                            }
+                            .foregroundStyle(selected ? palette.accent : palette.secondaryText)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(selected ? palette.panel : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 8)
+                        .keyboardShortcut(tab.shortcut, modifiers: .command)
+                        .hoverEffect(.highlight)
+                        .accessibilityLabel(tab.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .foregroundStyle(selected ? palette.accent : palette.secondaryText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(selected ? palette.panel : Color.clear)
-                    )
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 8)
-                .keyboardShortcut(tab.shortcut, modifiers: .command)
-                .hoverEffect(.highlight)
-                .accessibilityLabel(tab.title)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
-
-            Spacer(minLength: 0)
+            .scrollBounceBehavior(.basedOnSize)
             lockButton.padding(.horizontal, 20).padding(.bottom, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

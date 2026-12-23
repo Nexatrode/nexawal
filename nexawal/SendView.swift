@@ -396,10 +396,8 @@ struct SendView: View {
                         Text(L10n.t("To address"))
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)
-                        Text(verbatim: payment.intent.destination)
-                            .font(.system(.subheadline, design: .monospaced))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                        PaymentAddressText(value: payment.intent.destination, style: .subheadline,
+                                           color: classicPalette?.primaryText ?? .primary)
                     }
 
                     VStack(alignment: .leading, spacing: 16) {
@@ -654,35 +652,31 @@ struct SendView: View {
 
         do {
             try await viewModel.authenticateForSensitiveAction(prompt: L10n.t("Authenticate to send Monero"))
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
             guard isCurrent(payment) else {
                 errorMessage = L10n.t("Preview the fee before sending.")
                 return
             }
             guard checkBalance(payment) else { return }
+            let receipt: (txid: String, fee: UInt64)
+            let successMessage: String
+            sendAttempted = true
             if payment.intent.maximum {
                 // Recalculate, but never relay a fee above the user's approved ceiling.
                 let result: (txid: String, amount: UInt64, fee: UInt64)
                 if let minor = payment.intent.source {
-                    sendAttempted = true
                     result = try await walletManager.sweep(fromSubaddressMinor: minor, toAddress: destination, approvedMaxFee: approvedMaxFee, ringLen: ring)
-                    infoMessage = L10n.format("Swept max spendable from selected subaddress via %@.", policyText())
+                    successMessage = L10n.format("Swept max spendable from selected subaddress via %@.", policyText())
                 } else {
-                    sendAttempted = true
                     result = try await walletManager.sweep(toAddress: destination, approvedMaxFee: approvedMaxFee, ringLen: ring)
-                    infoMessage = L10n.format("Swept max spendable via %@.", policyText())
+                    successMessage = L10n.format("Swept max spendable via %@.", policyText())
                 }
 
-                sentTxid = result.txid
-                sentFeePiconero = result.fee
-                AppHaptics.success()
-                SendSounds.success()
-                FiatPriceService.shared.recordSend(txid: result.txid)
-
+                receipt = (result.txid, result.fee)
             } else {
                 let amountPico = payment.amount
                 let result: (txid: String, fee: UInt64)
                 if let minor = payment.intent.source {
-                    sendAttempted = true
                     result = try await walletManager.send(
                         fromSubaddressMinor: minor,
                         toAddress: destination,
@@ -690,22 +684,25 @@ struct SendView: View {
                         approvedMaxFee: approvedMaxFee,
                         ringLen: ring
                     )
-                    infoMessage = L10n.format("Transaction broadcast from selected subaddress via %@.", policyText())
+                    successMessage = L10n.format("Transaction broadcast from selected subaddress via %@.", policyText())
                 } else {
-                    sendAttempted = true
                     result = try await walletManager.send(toAddress: destination, amountPiconero: amountPico, approvedMaxFee: approvedMaxFee, ringLen: ring)
-                    infoMessage = L10n.format("Transaction broadcast via %@.", policyText())
+                    successMessage = L10n.format("Transaction broadcast via %@.", policyText())
                 }
 
-                sentTxid = result.txid
-                sentFeePiconero = result.fee
-                AppHaptics.success()
-                SendSounds.success()
-                FiatPriceService.shared.recordSend(txid: result.txid)
+                receipt = result
             }
 
-            // Clear only the draft that was sent. A new wallet may have opened during relay.
+            // A late receipt must not populate a different wallet’s UI or fiat history.
             guard viewModel.historySession.uuidString == payment.intent.session else { return }
+            infoMessage = successMessage
+            sentTxid = receipt.txid
+            sentFeePiconero = receipt.fee
+            AppHaptics.success()
+            SendSounds.success()
+            FiatPriceService.shared.recordSend(txid: receipt.txid)
+
+            // An incoming payment URI may have replaced the draft during relay.
             if form.wrappedValue == approvedDraft {
                 amountXMR = ""
                 amountInputMode = .xmr
@@ -716,18 +713,22 @@ struct SendView: View {
             }
             review = nil
             await viewModel.updateBalance()
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
             await refreshSubaddressBalanceIfNeeded()
         } catch let recovered as SendSafety.PreviousPaymentRecovered {
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
             let txid = recovered.txid
             infoMessage = L10n.t("Previous payment recovered. The new payment was not sent. Preview it again.") + "\nTXID: \(txid)"
             await viewModel.updateBalance()
         } catch is SendSafety.FeeApprovalError {
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
             if sendAttempted {
                 AppHaptics.failure()
                 SendSounds.failure()
             }
             errorMessage = L10n.t("The network fee increased. Nothing was broadcast. Preview the fee and confirm again.")
         } catch {
+            guard viewModel.historySession.uuidString == payment.intent.session else { return }
             let authMessage = authRetryMessage(for: error)
             if sendAttempted && authMessage == nil {
                 AppHaptics.failure()

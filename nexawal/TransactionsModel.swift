@@ -31,6 +31,12 @@ final class TransactionsModel: ObservableObject {
         self.fetch = fetch; self.onRows = onRows
     }
 
+    func matches(_ filter: WalletCoreFFIClient.HistoryQuery) -> Bool {
+        var displayed = query
+        displayed.anchorTxid = nil
+        return displayed == filter
+    }
+
     func reset(walletId: String, query: WalletCoreFFIClient.HistoryQuery, anchor: String? = nil) async {
         generation = UUID(); inFlight.removeAll(); failed.removeAll()
         self.walletId = walletId; self.query = query; self.query.anchorTxid = anchor

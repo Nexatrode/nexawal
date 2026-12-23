@@ -129,7 +129,7 @@ struct TransactionsView: View {
                         Label(L10n.t("Export matching transactions (CSV)"), systemImage: "square.and.arrow.up")
                     }
                 }
-                .disabled(model.count == 0 || model.loading || model.changed || isExporting)
+                .disabled(!model.matches(query) || model.count == 0 || model.loading || model.changed || isExporting)
                 if let exportError { Text(exportError).font(.caption).foregroundStyle(palette?.danger ?? .red) }
                 if !viewModel.isSynced { Text("History may be incomplete while syncing.").font(.caption).foregroundStyle(.secondary) }
                 if model.changed {
@@ -163,6 +163,8 @@ struct TransactionsView: View {
                         } label: { WalletTransferRow(transfer: row, viewModel: viewModel) }
                             .buttonStyle(.plain)
                             .transactionCopyActions(row.txid)
+                            // Rows from the previous search can still be visible during debounce.
+                            .disabled(!model.matches(query))
                             .hoverEffect(.highlight)
                             .accessibilityAddTraits(wide && selected?.txid == row.txid ? .isSelected : [])
                             .listRowBackground(wide && selected?.txid == row.txid

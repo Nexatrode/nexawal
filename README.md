@@ -5,7 +5,7 @@
 - iOS / Mac Catalyst app: this repository
 - Android app: [nexawal-android](https://github.com/Nexatrode/nexawal-android)
 - Desktop (macOS, Windows, Linux): [nexawal-gpui](https://github.com/Nexatrode/nexawal-gpui)
-- Shared wallet core (SPM): [MoneroWalletCoreFFI](https://github.com/cacaosteve/MoneroWalletCoreFFI) pinned to `c5430e9` (WalletCore 0.1.19)
+- Shared wallet core (SPM): [MoneroWalletCoreFFI](https://github.com/cacaosteve/MoneroWalletCoreFFI) pinned to `243f25e` (WalletCore 0.1.20)
 - Monero library work: [monero-oxide](https://github.com/cacaosteve/monero-oxide) (fork pin used by the core)
 - Website: [nexatrode.com](https://nexatrode.com)
 
@@ -62,9 +62,9 @@ Xcode resolves `MoneroWalletCoreFFI` at the release-candidate revision recorded 
 
 ## Adaptive layout testing
 
-- Send/Receive drafts are memory-only and belong to the unlocked session, not to
-  the current tab/sidebar layout. Locking, replacing the wallet, or resetting its
-  history session discards them. Fee approvals and in-flight sends are not drafts.
+- Send and Receive drafts stay in memory across layout changes and ordinary
+  relocks. Replacing the wallet or resetting its history session clears them.
+  A relock discards payment approval, so sending requires a fresh review.
 - On iOS 27.1+, one native adaptive tab container remains attached while resizing.
   Forms and the QR scanner avoid active division regions, including hinge margins.
   Earlier iPhone/iPad layouts keep their existing tab/sidebar presentation.

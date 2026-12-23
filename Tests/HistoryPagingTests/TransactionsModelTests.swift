@@ -45,6 +45,19 @@ private actor CsvPageSource {
 
 @MainActor
 final class TransactionsModelTests: XCTestCase {
+    func testHistoryActionsRequireTheDisplayedFilter() async {
+        let source = PageSource()
+        let model = TransactionsModel(fetch: { try await source.fetch(id: $0, query: $1) })
+        await model.reset(walletId: "fixture", query: .init())
+        XCTAssertTrue(model.matches(.init()))
+        XCTAssertFalse(model.matches(.init(search: "abcd")))
+        XCTAssertFalse(model.matches(.init(filter: "sent")))
+
+        await model.reset(walletId: "fixture", query: .init(filter: "sent"))
+        XCTAssertTrue(model.matches(.init(filter: "sent")))
+        XCTAssertFalse(model.matches(.init()))
+    }
+
     func testLateViewportResponsesDoNotEvictVisibleRows() async throws {
         let source = PageSource()
         let model = TransactionsModel(fetch: { try await source.fetch(id: $0, query: $1) })
