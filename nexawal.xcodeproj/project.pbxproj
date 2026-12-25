@@ -424,7 +424,7 @@
 /* Begin XCRemoteSwiftPackageReference section */
 		AAC2C8C22F0E21BC0080C162 /* XCRemoteSwiftPackageReference "MoneroWalletCoreFFI" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/cacaosteve/MoneroWalletCoreFFI.git";
+			repositoryURL = "https://github.com/cacaosteve/MoneroWalletCoreFFI-clean.git";
 			requirement = {
 				kind = revision;
 				revision = 243f25e1a3872afc0edbaf943097c7d2ee3e6bb9;

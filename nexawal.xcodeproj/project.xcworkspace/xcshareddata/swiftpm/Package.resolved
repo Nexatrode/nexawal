@@ -1,10 +1,10 @@
 {
-  "originHash" : "cb38ba6cc5477b94beeadd11e230da8afb659c8ee14b58579553e97636710864",
+  "originHash" : "28a26dfe31087b7be8e9de6323387e0bb865a29c88b7e618ace96c69f5f7e129",
   "pins" : [
     {
-      "identity" : "monerowalletcoreffi",
+      "identity" : "monerowalletcoreffi-clean",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/cacaosteve/MoneroWalletCoreFFI.git",
+      "location" : "https://github.com/cacaosteve/MoneroWalletCoreFFI-clean.git",
       "state" : {
         "revision" : "243f25e1a3872afc0edbaf943097c7d2ee3e6bb9"
       }
